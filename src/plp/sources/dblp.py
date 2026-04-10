@@ -212,7 +212,11 @@ def fetch(
         return bool(is_set and is_set())
 
     try:
-        with httpx.Client(timeout=60.0, headers={"User-Agent": "plp/0.1"}) as client:
+        with httpx.Client(
+            timeout=60.0,
+            headers={"User-Agent": "plp/0.1"},
+            follow_redirects=True,
+        ) as client:
             for venue in cfg.venues:
                 venue_name = venue.get("name") or "unknown"
                 queries = venue.get("queries") or []

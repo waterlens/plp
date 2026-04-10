@@ -247,7 +247,11 @@ def fetch(
         return bool(is_set and is_set())
 
     try:
-        with httpx.Client(timeout=60.0, headers={"User-Agent": "plp/0.1"}) as client:
+        with httpx.Client(
+            timeout=60.0,
+            headers={"User-Agent": "plp/0.1"},
+            follow_redirects=True,
+        ) as client:
             start = 0
             while pages_fetched < cfg.max_pages:
                 if _should_stop():

@@ -226,6 +226,7 @@ class CrossrefClient:
         self._client = http_client or httpx.Client(
             timeout=cfg.request_timeout_seconds,
             headers=headers,
+            follow_redirects=True,
         )
 
     def close(self) -> None:

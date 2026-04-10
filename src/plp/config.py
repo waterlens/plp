@@ -51,7 +51,7 @@ class ArxivConfig:
     max_pages: int = 10
     refresh_window_days: int = 120
     request_delay_seconds: float = 3.0
-    base_url: str = "http://export.arxiv.org/api/query"
+    base_url: str = "https://export.arxiv.org/api/query"
 
 
 @dataclass
