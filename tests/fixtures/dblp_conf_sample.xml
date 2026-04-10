@@ -1,0 +1,24 @@
+<bht key="db/conf/esop/esop2024-1.bht" title="ESOP 2024, Part I">
+<h1>ESOP 2024, Part I</h1>
+<dblpcites><r style="ee"><inproceedings key="conf/esop/FooB24" mdate="2025-01-19">
+<author pid="f/F">Alice Foo</author>
+<author pid="b/B">Bob Bar</author>
+<title>Typed Foo for ESOP.</title>
+<pages>3-27</pages>
+<year>2024</year>
+<booktitle>ESOP (1)</booktitle>
+<ee type="oa">https://doi.org/10.1007/978-3-031-00000-0_1</ee>
+<url>db/conf/esop/esop2024-1.html#FooB24</url>
+<crossref>conf/esop/2024-1</crossref>
+</inproceedings>
+</r><r style="ee"><inproceedings key="conf/esop/BazQ24" mdate="2025-01-19">
+<author pid="q/Q">Carol Qux</author>
+<title>Effectful Bar for ESOP.</title>
+<pages>28-52</pages>
+<year>2024</year>
+<booktitle>ESOP (1)</booktitle>
+<ee type="oa">https://doi.org/10.1007/978-3-031-00000-0_2</ee>
+<url>db/conf/esop/esop2024-1.html#BazQ24</url>
+</inproceedings>
+</r></dblpcites>
+</bht>

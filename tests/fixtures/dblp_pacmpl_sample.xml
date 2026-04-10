@@ -1,0 +1,51 @@
+<bht key="db/journals/pacmpl/pacmpl8.bht" title="Proceedings of the ACM on Programming Languages, Volume 8">
+<h1><ref href="db/journals/pacmpl/index.html">Proceedings of the ACM on Programming Languages</ref>, Volume 8</h1>
+<h2>Volume 8, Number POPL, January 2024</h2>
+<dblpcites><r style="ee"><article key="journals/pacmpl/BergstrasserGLZ24" mdate="2025-01-19">
+<author orcid="0000-0002-4681-2149" pid="287/2003">Pascal Bergsträßer</author>
+<author orcid="0000-0002-0775-7781" pid="160/7709">Moses Ganardi</author>
+<author orcid="0000-0003-4715-5096" pid="38/2655">Anthony W. Lin</author>
+<title>Ramsey Quantifiers in Linear Arithmetics.</title>
+<pages>1-32</pages>
+<year>2024</year>
+<month>January</month>
+<volume>8</volume>
+<journal>Proc. ACM Program. Lang.</journal>
+<number>POPL</number>
+<ee type="oa">https://doi.org/10.1145/3632843</ee>
+<ee>https://www.wikidata.org/entity/Q130972766</ee>
+<url>db/journals/pacmpl/pacmpl8.html#BergstrasserGLZ24</url>
+</article>
+</r><r style="ee"><article key="journals/pacmpl/ExamplePLDI24" mdate="2025-01-19">
+<author pid="x/X">Alice Example</author>
+<title>A PLDI Paper.</title>
+<year>2024</year>
+<volume>8</volume>
+<journal>Proc. ACM Program. Lang.</journal>
+<number>PLDI</number>
+<ee type="oa">https://doi.org/10.1145/pldi.0001</ee>
+<url>db/journals/pacmpl/pacmpl8.html#ExamplePLDI24</url>
+</article>
+</r><r style="ee"><article key="journals/pacmpl/ExampleOOPSLA2" mdate="2025-01-19">
+<author pid="y/Y">Bob Example</author>
+<author pid="z/Z">Carol Example</author>
+<title>An OOPSLA2 Paper.</title>
+<year>2024</year>
+<volume>8</volume>
+<journal>Proc. ACM Program. Lang.</journal>
+<number>OOPSLA2</number>
+<ee type="oa">https://doi.org/10.1145/oopsla2.0001</ee>
+<url>db/journals/pacmpl/pacmpl8.html#ExampleOOPSLA2</url>
+</article>
+</r><r style="ee"><article key="journals/pacmpl/UnrelatedICFP24" mdate="2025-01-19">
+<author pid="q/Q">Dave Example</author>
+<title>An ICFP paper that should not match POPL.</title>
+<year>2024</year>
+<volume>8</volume>
+<journal>Proc. ACM Program. Lang.</journal>
+<number>ICFP</number>
+<ee type="oa">https://doi.org/10.1145/icfp.0001</ee>
+<url>db/journals/pacmpl/pacmpl8.html#UnrelatedICFP24</url>
+</article>
+</r></dblpcites>
+</bht>

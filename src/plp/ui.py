@@ -218,8 +218,10 @@ def render_fetch(result: dict[str, Any]) -> None:
         note_parts: list[str] = []
         if "pages_fetched" in data:
             note_parts.append(f"pages={data['pages_fetched']}")
-        if "queries_run" in data:
-            note_parts.append(f"queries={data['queries_run']}")
+        if "volumes_fetched" in data:
+            note_parts.append(f"volumes={data['volumes_fetched']}")
+        if "volumes_missing" in data:
+            note_parts.append(f"missing={data['volumes_missing']}")
         if "papers_seen" in data:
             note_parts.append(f"seen={data['papers_seen']}")
         reason = data.get("stopped_reason")

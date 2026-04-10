@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from plp.config import DblpConfig, DblpConfVenue, DblpPacmplConfig
 from plp.sources import arxiv, dblp
 
 
@@ -27,35 +28,82 @@ def test_arxiv_parse_feed():
     assert second.arxiv_id == "2312.00123"
 
 
-def test_dblp_hit_to_record_list_authors():
-    import json
+def test_dblp_parse_pacmpl_bht_xml():
+    text = (FIXTURES / "dblp_pacmpl_sample.xml").read_text(encoding="utf-8")
+    pubs = dblp.parse_bht_xml(text)
+    # 4 <article> elements in the fixture.
+    assert len(pubs) == 4
+    first = pubs[0]
+    assert first.kind == "article"
+    assert first.key == "journals/pacmpl/BergstrasserGLZ24"
+    # Trailing period stripped.
+    assert first.title == "Ramsey Quantifiers in Linear Arithmetics"
+    # Three authors, unicode preserved.
+    assert first.authors == [
+        "Pascal Bergsträßer",
+        "Moses Ganardi",
+        "Anthony W. Lin",
+    ]
+    assert first.year == 2024
+    assert first.number == "POPL"
+    # DOI extracted from the <ee type="oa"> element, not the Wikidata one.
+    assert first.doi == "10.1145/3632843"
+    # Non-DOI EE URLs survive in ee_urls.
+    assert "https://www.wikidata.org/entity/Q130972766" in first.ee_urls
+    assert first.dblp_url == "https://dblp.org/db/journals/pacmpl/pacmpl8.html#BergstrasserGLZ24"
 
-    text = (FIXTURES / "dblp_sample.json").read_text(encoding="utf-8")
-    hits = dblp.parse_hits(text)
-    assert len(hits) == 2
 
-    rec = dblp.hit_to_record(hits[0], venue_label="POPL")
-    assert rec is not None
-    assert rec.title == "A Linear Type System for Foo"  # trailing dot stripped
-    assert rec.year == 2024
-    assert rec.authors == ["Alice Example", "Bob Example"]
-    assert rec.dblp_key == "conf/popl/ExampleE24"
-    assert rec.doi == "10.1145/abcd.1234"
+def test_dblp_parse_conf_bht_xml():
+    text = (FIXTURES / "dblp_conf_sample.xml").read_text(encoding="utf-8")
+    pubs = dblp.parse_bht_xml(text)
+    assert len(pubs) == 2
+    first = pubs[0]
+    assert first.kind == "inproceedings"
+    assert first.key == "conf/esop/FooB24"
+    assert first.title == "Typed Foo for ESOP"
+    assert first.booktitle == "ESOP (1)"
+    assert first.number is None  # conf entries don't carry <number>
+    assert first.doi == "10.1007/978-3-031-00000-0_1"
+    assert first.authors == ["Alice Foo", "Bob Bar"]
+
+
+def test_dblp_raw_to_record_stamps_venue_and_sources():
+    text = (FIXTURES / "dblp_pacmpl_sample.xml").read_text(encoding="utf-8")
+    pubs = dblp.parse_bht_xml(text)
+    rec = dblp.raw_to_record(pubs[0], venue_label="POPL")
     assert rec.venue == "POPL"
+    assert rec.dblp_key == "journals/pacmpl/BergstrasserGLZ24"
+    assert rec.doi == "10.1145/3632843"
     assert rec.sources == ["dblp"]
+    # DBLP HTML URL comes through as a source_url.
+    assert any("dblp.org" in u for u in rec.source_urls)
+    # published is derived from year.
+    assert rec.published == "2024-01-01"
 
 
-def test_dblp_hit_to_record_single_author():
-    import json
-    text = (FIXTURES / "dblp_sample.json").read_text(encoding="utf-8")
-    hits = dblp.parse_hits(text)
-    rec = dblp.hit_to_record(hits[1], venue_label="PLDI")
-    assert rec is not None
-    assert rec.authors == ["Carol Example"]
-    assert rec.year == 2023
-    assert rec.venue == "PLDI"
+def test_dblp_pacmpl_section_venue_mapping():
+    cfg = DblpPacmplConfig()
+    # Default sections map OOPSLA/OOPSLA1/OOPSLA2 all to "OOPSLA".
+    assert dblp._match_venue_for_number("OOPSLA2", cfg.sections) == "OOPSLA"
+    assert dblp._match_venue_for_number("POPL", cfg.sections) == "POPL"
+    assert dblp._match_venue_for_number("SAS", cfg.sections) is None
+    # Unknown / None fall through.
+    assert dblp._match_venue_for_number(None, cfg.sections) is None
 
 
-def test_dblp_parse_empty_on_bad_json():
-    assert dblp.parse_hits("not json") == []
-    assert dblp.parse_hits('{"result": {}}') == []
+def test_dblp_pacmpl_volume_range():
+    cfg = DblpPacmplConfig(first_volume=1, first_year=2017)
+    rng = dblp._pacmpl_volume_range(cfg, year_min=2022, year_max=2024)
+    assert list(rng) == [6, 7, 8]
+
+
+def test_dblp_slug_from_stream():
+    assert dblp._slug_from_stream("conf/esop") == "esop"
+    assert dblp._slug_from_stream("conf/esop/") == "esop"
+    assert dblp._slug_from_stream("journals/pacmpl") == "pacmpl"
+
+
+def test_dblp_parse_bad_xml_returns_empty():
+    assert dblp.parse_bht_xml("not xml") == []
+    # Well-formed XML with no article/inproceedings → empty list.
+    assert dblp.parse_bht_xml("<bht><h1>empty</h1></bht>") == []

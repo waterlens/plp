@@ -234,7 +234,8 @@ def run_fetch(
             )
             results["dblp"] = {
                 "stats": counters.__dict__,
-                "queries_run": result.queries_run,
+                "volumes_fetched": result.volumes_fetched,
+                "volumes_missing": result.volumes_missing,
                 "papers_seen": result.papers_seen,
                 "stopped_reason": result.stopped_reason,
             }

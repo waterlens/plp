@@ -1,32 +1,52 @@
 """DBLP source.
 
-Uses DBLP's public publication search API (JSON). For each configured
-venue we run one or more queries (to cover e.g. POPL papers that now
-ship through the PACMPL journal). Paginates with ``f``/``h`` parameters.
+DBLP's publication *search* API (``/search/publ/api``) is full-text
+only — it has no documented venue/stream/toc filter that actually
+works. (``stream:conf/popl``, ``venue:POPL``, ``toc:db/conf/...`` all
+return either 0 hits or unrelated papers.) To actually scope a fetch
+to a specific venue we use DBLP's **per-volume bibliography XML**
+endpoints instead.
 
-DBLP has no abstracts and no PDFs, so records from this source are
-primarily DBLP keys + DOI + authors/title/year/venue which is enough for
-dedup and for export.
+Two URL shapes cover every venue in the default config:
 
-Known limitations:
-- DBLP coverage for PACMPL-carried POPL/ICFP/OOPSLA papers depends on
-  how the user's queries match the PACMPL stream.
-- DBLP rate limits are polite; we insert a configurable delay.
+1. PACMPL (POPL / PLDI / ICFP / OOPSLA from 2017 onward)::
+
+       https://dblp.org/db/journals/pacmpl/pacmpl{N}.xml
+
+   Each volume ``N`` maps to the year ``first_year + N - 1``. Every
+   ``<article>`` inside carries a ``<number>`` element whose value
+   identifies the section (POPL / PLDI / ICFP / OOPSLA /
+   OOPSLA1 / OOPSLA2), which is how we split a single volume back
+   into individual venues.
+
+2. LNCS-style conferences (ESOP, ECOOP, legacy POPL/PLDI/...)::
+
+       https://dblp.org/db/<stream>/<slug>{year}[<suffix>].xml
+
+   where ``slug`` is the last segment of ``stream`` (``conf/esop`` →
+   ``esop``). Some years split across multiple LNCS volumes; we probe
+   the configured ``split_suffixes`` (``""``, ``"-1"``, ...) until we
+   hit a 404.
+
+Both URL families return the same BHT XML format, parsed by
+``parse_bht_xml``. HTML is never scraped. Each volume is cached
+through the shared request cache (recent TTL for volumes within the
+refresh window, stable TTL for older volumes that won't change).
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import time
-from dataclasses import dataclass
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import httpx
 
 from plp.cache import RequestCache
-from plp.config import DblpConfig
+from plp.config import DblpConfig, DblpConfVenue, DblpPacmplConfig
 from plp.models import PaperRecord
 from plp.normalize import normalize_dblp_key, normalize_doi
 
@@ -34,147 +54,259 @@ from plp.normalize import normalize_dblp_key, normalize_doi
 log = logging.getLogger("plp.dblp")
 
 
+# ---------------------------------------------------------------------------
+# parsing
+
+
 @dataclass
-class DblpFetchResult:
-    papers_seen: int
-    queries_run: int
-    stopped_reason: str
+class RawPublication:
+    """What ``parse_bht_xml`` yields per ``<article>``/``<inproceedings>`` element."""
+
+    kind: str          # "article" or "inproceedings"
+    key: str           # DBLP key, e.g. "journals/pacmpl/BergstrasserGLZ24"
+    title: str
+    authors: list[str]
+    year: Optional[int]
+    number: Optional[str]           # PACMPL section marker (POPL/PLDI/...)
+    booktitle: Optional[str]        # "POPL 2024" for conf entries
+    journal: Optional[str]          # "Proc. ACM Program. Lang." for articles
+    doi: Optional[str]
+    ee_urls: list[str] = field(default_factory=list)
+    dblp_url: Optional[str] = None
 
 
-def parse_hits(json_text: str) -> list[dict[str, Any]]:
-    """Return the list of raw DBLP hit dicts from a search response body."""
+def _text(elem: Optional[ET.Element]) -> Optional[str]:
+    if elem is None:
+        return None
+    t = (elem.text or "").strip()
+    return t or None
+
+
+def _int_or_none(elem: Optional[ET.Element]) -> Optional[int]:
+    t = _text(elem)
+    if t is None:
+        return None
     try:
-        data = json.loads(json_text)
-    except json.JSONDecodeError as e:
-        log.warning("failed to parse dblp json: %s", e)
-        return []
-    try:
-        return list(data["result"]["hits"].get("hit", []))
-    except (KeyError, TypeError):
-        return []
-
-
-def hit_to_record(hit: dict[str, Any], venue_label: str) -> Optional[PaperRecord]:
-    """Convert a single DBLP hit into a ``PaperRecord``.
-
-    The DBLP JSON schema nests interesting fields under ``info``.
-    """
-    info = hit.get("info") or {}
-    title = (info.get("title") or "").strip().rstrip(".")
-    if not title:
+        return int(t)
+    except ValueError:
         return None
 
-    year_raw = info.get("year")
-    try:
-        year = int(year_raw) if year_raw is not None else None
-    except (TypeError, ValueError):
-        year = None
 
-    # authors: may be {"author": {...}} or {"author": [{...}, {...}]}
-    authors_list: list[str] = []
-    author_field = (info.get("authors") or {}).get("author")
-    if author_field:
-        if isinstance(author_field, list):
-            for a in author_field:
-                if isinstance(a, dict):
-                    name = a.get("text", "")
-                elif isinstance(a, str):
-                    name = a
-                else:
-                    name = ""
-                if name:
-                    authors_list.append(str(name).strip())
-        elif isinstance(author_field, dict):
-            name = author_field.get("text", "")
-            if name:
-                authors_list.append(str(name).strip())
-        elif isinstance(author_field, str):
-            authors_list.append(author_field.strip())
+def _extract_doi(ee_texts: list[str]) -> Optional[str]:
+    """Pick the first DOI URL out of a list of ``<ee>`` URLs."""
+    for url in ee_texts:
+        if not isinstance(url, str):
+            continue
+        u = url.strip()
+        low = u.lower()
+        if low.startswith("https://doi.org/") or low.startswith("http://dx.doi.org/"):
+            return normalize_doi(u)
+    return None
 
-    dblp_key = normalize_dblp_key(info.get("key"))
-    doi = normalize_doi(info.get("doi"))
-    ee = info.get("ee")
-    source_urls: list[str] = []
-    if isinstance(ee, str):
-        source_urls.append(ee)
-    elif isinstance(ee, list):
-        for item in ee:
-            if isinstance(item, str):
-                source_urls.append(item)
-            elif isinstance(item, dict) and item.get("text"):
-                source_urls.append(str(item["text"]))
 
-    url = info.get("url")
-    if isinstance(url, str) and url not in source_urls:
-        source_urls.append(url)
+def _parse_pub_element(elem: ET.Element) -> Optional[RawPublication]:
+    key = elem.get("key") or ""
+    if not key:
+        return None
+    title_el = elem.find("title")
+    raw_title = _text(title_el)
+    if not raw_title:
+        return None
+    title = raw_title.rstrip(".").strip()
 
-    # DBLP "venue" may be a stream name or list; prefer the user's venue
-    # label which is more readable.
-    venue = venue_label
-    return PaperRecord(
+    authors = [
+        (a.text or "").strip()
+        for a in elem.findall("author")
+        if a.text and a.text.strip()
+    ]
+
+    year = _int_or_none(elem.find("year"))
+    number = _text(elem.find("number"))
+    booktitle = _text(elem.find("booktitle"))
+    journal = _text(elem.find("journal"))
+    dblp_url_rel = _text(elem.find("url"))
+    dblp_url = (
+        f"https://dblp.org/{dblp_url_rel}" if dblp_url_rel else None
+    )
+
+    ee_texts = [e.text.strip() for e in elem.findall("ee") if e.text and e.text.strip()]
+    doi = _extract_doi(ee_texts)
+
+    return RawPublication(
+        kind=elem.tag,
+        key=key,
         title=title,
-        authors=authors_list,
+        authors=authors,
         year=year,
-        published=f"{year}-01-01" if year else None,
-        venue=venue,
-        abstract=None,
+        number=number,
+        booktitle=booktitle,
+        journal=journal,
         doi=doi,
+        ee_urls=ee_texts,
+        dblp_url=dblp_url,
+    )
+
+
+def parse_bht_xml(xml_text: str) -> list[RawPublication]:
+    """Parse a BHT XML document into a list of ``RawPublication``.
+
+    BHT documents wrap `<article>` / `<inproceedings>` inside
+    `<bht>` → `<dblpcites>` → `<r>` but we just walk the tree with
+    ``.iter()`` so the wrapping hierarchy doesn't matter.
+    """
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as e:
+        log.warning("failed to parse DBLP BHT XML: %s", e)
+        return []
+    out: list[RawPublication] = []
+    for elem in list(root.iter("article")) + list(root.iter("inproceedings")):
+        rec = _parse_pub_element(elem)
+        if rec is not None:
+            out.append(rec)
+    return out
+
+
+def raw_to_record(raw: RawPublication, *, venue_label: str) -> PaperRecord:
+    """Convert a parsed BHT entry into a normalized ``PaperRecord``."""
+    source_urls: list[str] = []
+    if raw.dblp_url:
+        source_urls.append(raw.dblp_url)
+    for u in raw.ee_urls:
+        if u not in source_urls:
+            source_urls.append(u)
+
+    published = f"{raw.year}-01-01" if raw.year else None
+
+    return PaperRecord(
+        title=raw.title,
+        authors=raw.authors,
+        year=raw.year,
+        published=published,
+        venue=venue_label,
+        abstract=None,
+        doi=raw.doi,
         arxiv_id=None,
-        dblp_key=dblp_key,
+        dblp_key=normalize_dblp_key(raw.key),
         source_urls=source_urls,
         pdf_url=None,
         sources=["dblp"],
     )
 
 
-def _request_page(
+# ---------------------------------------------------------------------------
+# fetching
+
+
+@dataclass
+class DblpFetchResult:
+    papers_seen: int
+    volumes_fetched: int
+    volumes_missing: int
+    stopped_reason: str
+
+
+def _slug_from_stream(stream: str) -> str:
+    """Last path segment of a stream identifier (``conf/esop`` → ``esop``)."""
+    return stream.rstrip("/").rsplit("/", 1)[-1]
+
+
+def _bht_url(base_url: str, stream: str, filename: str) -> str:
+    return f"{base_url.rstrip('/')}/db/{stream.strip('/')}/{filename}.xml"
+
+
+def _fetch_bht(
     client: httpx.Client,
     cache: RequestCache,
     *,
-    cfg: DblpConfig,
-    query: str,
-    offset: int,
+    stream: str,
+    filename: str,
+    base_url: str,
     bypass_cache: bool,
-) -> tuple[str, bool]:
-    params = {
-        "q": query,
-        "format": "json",
-        "h": str(cfg.page_size),
-        "f": str(offset),
-    }
+    ttl_kind: str,
+) -> tuple[Optional[str], bool, int]:
+    """Fetch one BHT XML document.
+
+    Returns ``(body_or_None, from_cache, status_code)``.
+    ``body_or_None`` is ``None`` for a 404 (expected for missing
+    volume suffixes). Caller handles transient errors via exceptions.
+    """
+    cache_params = {"stream": stream, "filename": filename}
     hit = cache.get(
-        source="dblp", endpoint="search/publ", params=params, bypass=bypass_cache
+        source="dblp",
+        endpoint="db/bht",
+        params=cache_params,
+        bypass=bypass_cache,
     )
     if hit is not None:
-        log.debug("dblp cache hit q=%r offset=%d", query, offset)
-        return hit.body, True
+        if hit.is_empty:
+            return None, True, hit.status_code or 404
+        return hit.body, True, hit.status_code or 200
 
-    log.info("dblp GET q=%r offset=%d h=%d", query, offset, cfg.page_size)
-    resp = client.get(cfg.base_url, params=params)
+    url = _bht_url(base_url, stream, filename)
+    log.info("dblp GET %s", url)
+    resp = client.get(url)
+    if resp.status_code == 404:
+        # Expected whenever a split suffix doesn't exist; cache it
+        # briefly via the empty-TTL so repeated runs don't re-probe.
+        cache.put(
+            source="dblp",
+            endpoint="db/bht",
+            params=cache_params,
+            body="",
+            status_code=404,
+            is_empty=True,
+            ttl_kind="empty",
+        )
+        return None, False, 404
     resp.raise_for_status()
     body = resp.text
     cache.put(
         source="dblp",
-        endpoint="search/publ",
-        params=params,
+        endpoint="db/bht",
+        params=cache_params,
         body=body,
         status_code=resp.status_code,
         is_empty=False,
-        ttl_kind="recent" if offset == 0 else "stable",
+        ttl_kind=ttl_kind,
     )
-    return body, False
+    return body, False, resp.status_code
 
 
-def _in_year_range(
-    record: PaperRecord, year_min: Optional[int], year_max: Optional[int]
-) -> bool:
-    if record.year is None:
-        return True  # don't silently drop year-less records
-    if year_min is not None and record.year < year_min:
-        return False
-    if year_max is not None and record.year > year_max:
-        return False
-    return True
+def _effective_year_range(cfg: DblpConfig) -> tuple[int, int]:
+    current_year = datetime.now(timezone.utc).year
+    if cfg.year_min is None and cfg.year_max is None:
+        y_min = current_year - max(0, cfg.refresh_window_years) + 1
+        y_max = current_year
+    else:
+        y_min = cfg.year_min if cfg.year_min is not None else 1970
+        y_max = cfg.year_max if cfg.year_max is not None else current_year
+    return y_min, y_max
+
+
+def _pacmpl_volume_range(
+    pcfg: DblpPacmplConfig, year_min: int, year_max: int
+) -> range:
+    """Translate a ``[year_min, year_max]`` range into PACMPL volume numbers."""
+    vol_min = pcfg.first_volume + max(0, year_min - pcfg.first_year)
+    vol_max = pcfg.first_volume + max(0, year_max - pcfg.first_year)
+    if vol_max < vol_min:
+        return range(0)
+    return range(vol_min, vol_max + 1)
+
+
+def _match_venue_for_number(
+    number: Optional[str], sections: dict[str, list[str]]
+) -> Optional[str]:
+    """Return the venue label whose ``sections`` list includes ``number``."""
+    if not number:
+        return None
+    want = number.strip().upper()
+    for venue_label, allowed in sections.items():
+        for a in allowed:
+            if a.strip().upper() == want:
+                return venue_label
+    return None
 
 
 def fetch(
@@ -187,23 +319,24 @@ def fetch(
     bypass_cache: bool = False,
     stop_event: Optional[object] = None,
 ) -> DblpFetchResult:
-    """Fetch configured DBLP venues.
+    """Fetch every configured PACMPL volume and conference year in range.
 
-    ``load_checkpoint(query_key)`` and ``save_checkpoint(query_key, ckpt, err)``
-    persist per-(venue, query) state in ``source_state``.
+    The request cache carries most of the incrementality work: repeated
+    runs re-issue the same URLs but hit the cache for stable volumes,
+    so per-volume checkpoints aren't strictly required for correctness.
+    We still write per-volume checkpoints into ``source_state`` for
+    observability.
     """
-    # Effective year range
+    year_min, year_max = _effective_year_range(cfg)
     current_year = datetime.now(timezone.utc).year
-    if cfg.year_min is None and cfg.year_max is None:
-        year_min = current_year - max(0, cfg.refresh_window_years) + 1
-        year_max = current_year
-    else:
-        year_min = cfg.year_min
-        year_max = cfg.year_max
 
-    papers_seen = 0
-    queries_run = 0
-    stopped = "ok"
+    def _ttl_for(year: int) -> str:
+        # Anything older than the refresh window is treated as stable;
+        # the most recent volumes get the shorter recent TTL because
+        # new papers can still land in them.
+        if current_year - year > max(0, cfg.refresh_window_years):
+            return "stable"
+        return "recent"
 
     def _should_stop() -> bool:
         if stop_event is None:
@@ -211,91 +344,163 @@ def fetch(
         is_set = getattr(stop_event, "is_set", None)
         return bool(is_set and is_set())
 
+    papers_seen = 0
+    volumes_fetched = 0
+    volumes_missing = 0
+    stopped = "ok"
+
+    client = httpx.Client(
+        timeout=cfg.request_timeout_seconds,
+        headers={"User-Agent": "plp/0.1"},
+        follow_redirects=True,
+    )
     try:
-        with httpx.Client(
-            timeout=60.0,
-            headers={"User-Agent": "plp/0.1"},
-            follow_redirects=True,
-        ) as client:
-            for venue in cfg.venues:
-                venue_name = venue.get("name") or "unknown"
-                queries = venue.get("queries") or []
-                if not queries:
+        # -- PACMPL (POPL/PLDI/ICFP/OOPSLA) ----------------------------------
+        if cfg.pacmpl.enabled:
+            vol_range = _pacmpl_volume_range(cfg.pacmpl, year_min, year_max)
+            for vol in vol_range:
+                if _should_stop():
+                    stopped = "interrupted"
+                    return DblpFetchResult(
+                        papers_seen, volumes_fetched, volumes_missing, stopped
+                    )
+                year_for_vol = cfg.pacmpl.first_year + (vol - cfg.pacmpl.first_volume)
+                filename = f"pacmpl{vol}"
+                query_key = f"pacmpl::{vol}"
+
+                try:
+                    body, from_cache, _status = _fetch_bht(
+                        client,
+                        cache,
+                        stream="journals/pacmpl",
+                        filename=filename,
+                        base_url=cfg.base_url,
+                        bypass_cache=bypass_cache,
+                        ttl_kind=_ttl_for(year_for_vol),
+                    )
+                except httpx.HTTPError as e:
+                    log.warning("dblp pacmpl vol %d fetch failed: %s", vol, e)
+                    save_checkpoint(query_key, {"volume": vol}, f"http_error: {e}")
+                    # Still touched the network — be polite before moving on.
+                    time.sleep(cfg.request_delay_seconds)
                     continue
-                for query in queries:
+
+                if body is None:
+                    # Volume doesn't exist (yet) — perfectly normal for
+                    # the current year on the first few runs of the year.
+                    volumes_missing += 1
+                    save_checkpoint(query_key, {"volume": vol, "missing": True}, None)
+                    if not from_cache:
+                        time.sleep(cfg.request_delay_seconds)
+                    continue
+
+                volumes_fetched += 1
+                for raw in parse_bht_xml(body):
+                    venue_label = _match_venue_for_number(
+                        raw.number, cfg.pacmpl.sections
+                    )
+                    if venue_label is None:
+                        continue
+                    record = raw_to_record(raw, venue_label=venue_label)
+                    if record.year is not None and not (year_min <= record.year <= year_max):
+                        continue
+                    try:
+                        upsert(record)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning(
+                            "dblp upsert failed for %s: %s", raw.key[:80], e
+                        )
+                        continue
+                    papers_seen += 1
+                save_checkpoint(query_key, {"volume": vol}, None)
+                if not from_cache:
+                    time.sleep(cfg.request_delay_seconds)
+
+        # -- Conference-style venues -----------------------------------------
+        for conf in cfg.confs:
+            slug = _slug_from_stream(conf.stream)
+            if not slug:
+                continue
+            for year in range(year_min, year_max + 1):
+                if _should_stop():
+                    stopped = "interrupted"
+                    return DblpFetchResult(
+                        papers_seen, volumes_fetched, volumes_missing, stopped
+                    )
+                any_volume_for_year = False
+                query_key = f"{conf.name}::{year}"
+                for suffix in conf.split_suffixes or [""]:
                     if _should_stop():
                         stopped = "interrupted"
-                        return DblpFetchResult(papers_seen, queries_run, stopped)
+                        return DblpFetchResult(
+                            papers_seen,
+                            volumes_fetched,
+                            volumes_missing,
+                            stopped,
+                        )
+                    filename = f"{slug}{year}{suffix}"
+                    try:
+                        body, from_cache, status = _fetch_bht(
+                            client,
+                            cache,
+                            stream=conf.stream,
+                            filename=filename,
+                            base_url=cfg.base_url,
+                            bypass_cache=bypass_cache,
+                            ttl_kind=_ttl_for(year),
+                        )
+                    except httpx.HTTPError as e:
+                        log.warning(
+                            "dblp %s %s fetch failed: %s", conf.name, filename, e
+                        )
+                        time.sleep(cfg.request_delay_seconds)
+                        continue
 
-                    query_key = f"{venue_name}::{query}"
-                    ckpt = load_checkpoint(query_key) or {}
-                    offset = int(ckpt.get("offset", 0))
-                    pages_this_query = 0
-
-                    while pages_this_query < cfg.max_pages:
-                        if _should_stop():
-                            stopped = "interrupted"
-                            return DblpFetchResult(papers_seen, queries_run, stopped)
-
-                        try:
-                            body, cache_hit = _request_page(
-                                client,
-                                cache,
-                                cfg=cfg,
-                                query=query,
-                                offset=offset,
-                                bypass_cache=bypass_cache,
-                            )
-                        except httpx.HTTPError as e:
-                            log.warning(
-                                "dblp HTTP error on %s offset=%d: %s",
-                                query_key,
-                                offset,
-                                e,
-                            )
-                            save_checkpoint(
-                                query_key,
-                                {"offset": offset},
-                                f"http_error: {e}",
-                            )
-                            break
-
-                        hits = parse_hits(body)
-                        pages_this_query += 1
-                        if not hits:
-                            # End of this query's results — reset offset
-                            # to 0 so the next run re-checks the newest
-                            # items. DBLP returns newest first with the
-                            # default sort.
-                            save_checkpoint(query_key, {"offset": 0}, None)
-                            break
-
-                        for hit in hits:
-                            rec = hit_to_record(hit, venue_name)
-                            if rec is None:
-                                continue
-                            if not _in_year_range(rec, year_min, year_max):
-                                continue
-                            upsert(rec)
-                            papers_seen += 1
-
-                        offset += cfg.page_size
-                        save_checkpoint(query_key, {"offset": offset}, None)
-                        if not cache_hit:
+                    if body is None:
+                        if not from_cache:
+                            # Even a 404 counts as a network hit —
+                            # honor the delay before the next request.
                             time.sleep(cfg.request_delay_seconds)
+                        # For the empty base suffix, a 404 just means
+                        # the year splits; keep probing. For numbered
+                        # suffixes, a 404 means we've walked past the
+                        # last split — stop probing further suffixes.
+                        if suffix == "":
+                            continue
+                        break
 
-                        if len(hits) < cfg.page_size:
-                            save_checkpoint(query_key, {"offset": 0}, None)
-                            break
+                    any_volume_for_year = True
+                    volumes_fetched += 1
+                    for raw in parse_bht_xml(body):
+                        record = raw_to_record(raw, venue_label=conf.name)
+                        if record.year is not None and not (
+                            year_min <= record.year <= year_max
+                        ):
+                            continue
+                        try:
+                            upsert(record)
+                        except Exception as e:  # noqa: BLE001
+                            log.warning(
+                                "dblp upsert failed for %s: %s", raw.key[:80], e
+                            )
+                            continue
+                        papers_seen += 1
+                    if not from_cache:
+                        time.sleep(cfg.request_delay_seconds)
+                if not any_volume_for_year:
+                    volumes_missing += 1
+                save_checkpoint(
+                    query_key,
+                    {"year": year, "found": any_volume_for_year},
+                    None,
+                )
 
-                    queries_run += 1
-
-    except httpx.HTTPError as e:
-        log.warning("dblp HTTP error: %s", e)
-        stopped = "http_error"
+    finally:
+        client.close()
 
     return DblpFetchResult(
         papers_seen=papers_seen,
-        queries_run=queries_run,
+        volumes_fetched=volumes_fetched,
+        volumes_missing=volumes_missing,
         stopped_reason=stopped,
     )

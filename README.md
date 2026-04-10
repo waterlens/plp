@@ -120,9 +120,14 @@ Fetches are checkpointed per source/query in the `source_state` table:
   run is encountered, when the refresh window is exceeded, or when
   `max_pages` is reached. The newest id + published date are stored so
   subsequent runs only pull the sliver of new papers.
-- **DBLP** paginates per configured venue query with ``f``/``h`` offsets.
-  Each page commits its offset before moving on, so an interrupted run
-  resumes from the exact same offset.
+- **DBLP** fetches one **volume XML per venue-year**, not search pages
+  (DBLP's publication search is full-text only and has no working
+  venue filter — see below). PACMPL volumes cover POPL/PLDI/ICFP/OOPSLA
+  from 2017 onward; LNCS-style venues like ESOP and ECOOP are fetched
+  per-year with split-suffix probing. Each successfully fetched volume
+  is upserted in its own transaction and written to `source_state` for
+  observability; stable older volumes are cached for 30 days so
+  re-runs are nearly free.
 
 Each successful paper is upserted in its own short SQLite transaction,
 so if the process dies mid-page the partial page is still persisted.
@@ -400,11 +405,14 @@ regenerate.
 
 ## Known limitations
 
-- **DBLP coverage for PACMPL-carried venues is heuristic.** POPL /
-  ICFP / OOPSLA papers that ship via the PACMPL journal are indexed
-  under multiple DBLP streams. The default config runs one query per
-  venue and an additional PACMPL query per venue, but you may need to
-  tune `dblp.venues` for the set of issues you care about.
+- **DBLP fetch requires a per-venue URL plan, not a search query.**
+  The `dblp.pacmpl` block enumerates PACMPL volume numbers (1→N, each
+  mapping to a year) and the `<number>` values (`POPL`, `PLDI`, `ICFP`,
+  `OOPSLA`, `OOPSLA1`, `OOPSLA2`) that count as each venue. The
+  `dblp.confs` block lists non-PACMPL venues (ESOP, ECOOP, legacy
+  proceedings) fetched as `db/<stream>/<slug><year>[<suffix>].xml`.
+  Legacy search-query configs from early `plp` versions no longer
+  apply — rerun `plp init-config` if your config still uses them.
 - **Crossref metadata can be incomplete.** Some DOIs lack `member`,
   `publisher`, `container-title`, or `abstract`. ACM detection falls
   back to the `10.1145/` prefix, and classification of DBLP-only
@@ -425,6 +433,11 @@ regenerate.
   DBLP-only paper gets its abstract from Crossref (if available) or
   nothing at all; classification falls back to title + venue + year
   when neither is present.
+- **DBLP publication search has no venue filter.** `venue:`, `stream:`,
+  and `toc:` prefixes don't actually scope the result set — they
+  either return 0 hits or full-text matches against unrelated papers.
+  This is why `plp` skips the search API entirely and goes directly
+  to the per-volume BHT XML endpoints under `https://dblp.org/db/...`.
 - **SAS, VMCAI, CPP are excluded by default** per spec. Add them to
   `dblp.venues` if you want them.
 - **OpenAlex / Semantic Scholar enrichment is not implemented.** The

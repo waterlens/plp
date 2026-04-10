@@ -32,14 +32,32 @@ DEFAULT_TAXONOMY: list[dict[str, str]] = [
     {"label": "uncategorized", "description": "Not clearly PL, or insufficient information to classify."},
 ]
 
-DEFAULT_DBLP_VENUES: list[dict[str, Any]] = [
-    # Core PL venues. SAS/VMCAI/CPP deliberately excluded per spec.
-    {"name": "POPL", "queries": ["stream:conf/popl", "stream:journals/pacmpl number:POPL"]},
-    {"name": "PLDI", "queries": ["stream:conf/pldi", "stream:journals/pacmpl number:PLDI"]},
-    {"name": "OOPSLA", "queries": ["stream:conf/oopsla", "stream:journals/pacmpl number:OOPSLA", "stream:journals/pacmpl number:OOPSLA1", "stream:journals/pacmpl number:OOPSLA2"]},
-    {"name": "ICFP", "queries": ["stream:conf/icfp", "stream:journals/pacmpl number:ICFP"]},
-    {"name": "ESOP", "queries": ["stream:conf/esop"]},
-    {"name": "ECOOP", "queries": ["stream:conf/ecoop"]},
+DEFAULT_DBLP_PACMPL_SECTIONS: dict[str, list[str]] = {
+    # Venue label → list of <number> values that count as that venue in
+    # PACMPL volume XMLs. OOPSLA moved from a single "OOPSLA" section
+    # to split "OOPSLA1"/"OOPSLA2" once it became biannual.
+    "POPL": ["POPL"],
+    "PLDI": ["PLDI"],
+    "ICFP": ["ICFP"],
+    "OOPSLA": ["OOPSLA", "OOPSLA1", "OOPSLA2"],
+}
+
+
+DEFAULT_DBLP_CONFS: list[dict[str, Any]] = [
+    # Venues that still publish through traditional LNCS-style
+    # proceedings, not PACMPL.
+    {
+        "name": "ESOP",
+        "stream": "conf/esop",
+        # ESOP frequently splits across multiple LNCS volumes; try the
+        # base filename first, then -1 / -2 / -3 suffixes.
+        "split_suffixes": ["", "-1", "-2", "-3"],
+    },
+    {
+        "name": "ECOOP",
+        "stream": "conf/ecoop",
+        "split_suffixes": [""],
+    },
 ]
 
 
@@ -55,16 +73,51 @@ class ArxivConfig:
 
 
 @dataclass
+class DblpPacmplConfig:
+    """Mapping between PACMPL volumes and the venues they carry.
+
+    ``first_volume`` at ``first_year``; each subsequent volume bumps the
+    year by one. ``sections`` maps the user-visible venue label to a
+    list of ``<number>`` values found inside the PACMPL volume XML
+    (POPL, PLDI, ICFP, OOPSLA, OOPSLA1, OOPSLA2, ...).
+    """
+
+    enabled: bool = True
+    first_volume: int = 1
+    first_year: int = 2017
+    sections: dict[str, list[str]] = field(
+        default_factory=lambda: {k: list(v) for k, v in DEFAULT_DBLP_PACMPL_SECTIONS.items()}
+    )
+
+
+@dataclass
+class DblpConfVenue:
+    """A conference that publishes through LNCS-style proceedings.
+
+    Fetched via ``https://dblp.org/db/<stream>/<slug><year><suffix>.xml``
+    where ``slug`` is the last path component of ``stream`` (``conf/esop`` → ``esop``).
+    """
+
+    name: str = ""
+    stream: str = ""
+    split_suffixes: list[str] = field(default_factory=lambda: [""])
+
+
+@dataclass
 class DblpConfig:
     enabled: bool = True
-    venues: list[dict[str, Any]] = field(default_factory=lambda: list(DEFAULT_DBLP_VENUES))
-    year_min: Optional[int] = None  # if None, use refresh_window_years
+    # Effective year range: ``[year_min, year_max]`` if both set,
+    # otherwise ``[current_year - refresh_window_years + 1, current_year]``.
+    year_min: Optional[int] = None
     year_max: Optional[int] = None
     refresh_window_years: int = 3
-    page_size: int = 1000
-    max_pages: int = 5
-    request_delay_seconds: float = 2.0
-    base_url: str = "https://dblp.org/search/publ/api"
+    request_delay_seconds: float = 3.0
+    request_timeout_seconds: float = 60.0
+    base_url: str = "https://dblp.org"
+    pacmpl: DblpPacmplConfig = field(default_factory=DblpPacmplConfig)
+    confs: list[DblpConfVenue] = field(
+        default_factory=lambda: [DblpConfVenue(**c) for c in DEFAULT_DBLP_CONFS]
+    )
 
 
 @dataclass
@@ -173,6 +226,13 @@ def load_config(path: str | Path) -> Config:
     if not isinstance(data, dict):
         raise ValueError(f"Config root must be a mapping, got {type(data).__name__}")
     _merge(cfg, data)
+    # ``_merge`` leaves list-of-dicts values as raw dicts; coerce
+    # ``dblp.confs`` into proper dataclass instances so downstream code
+    # can access ``conf.name`` etc.
+    cfg.dblp.confs = [
+        c if isinstance(c, DblpConfVenue) else DblpConfVenue(**c)
+        for c in cfg.dblp.confs
+    ]
     return cfg
 
 
@@ -197,37 +257,39 @@ arxiv:
 dblp:
   enabled: true
   refresh_window_years: 3
-  page_size: 1000
-  max_pages: 5
-  request_delay_seconds: 2.0
+  request_delay_seconds: 3.0
+  request_timeout_seconds: 60
   # year_min/year_max override refresh_window_years when set
   # year_min: 2022
-  # year_max: 2025
-  venues:
-    - name: POPL
-      queries:
-        - "stream:conf/popl"
-        - "stream:journals/pacmpl number:POPL"
-    - name: PLDI
-      queries:
-        - "stream:conf/pldi"
-        - "stream:journals/pacmpl number:PLDI"
-    - name: OOPSLA
-      queries:
-        - "stream:conf/oopsla"
-        - "stream:journals/pacmpl number:OOPSLA"
-        - "stream:journals/pacmpl number:OOPSLA1"
-        - "stream:journals/pacmpl number:OOPSLA2"
-    - name: ICFP
-      queries:
-        - "stream:conf/icfp"
-        - "stream:journals/pacmpl number:ICFP"
+  # year_max: 2026
+
+  # PACMPL is the journal form of POPL/PLDI/ICFP/OOPSLA (2017 onward).
+  # PACMPL volume 1 == 2017; each subsequent volume bumps the year by 1.
+  pacmpl:
+    enabled: true
+    first_volume: 1
+    first_year: 2017
+    # Venue label -> the <number> values in the volume XML that count
+    # as that venue. OOPSLA moved from a single section to OOPSLA1/2
+    # once it became biannual.
+    sections:
+      POPL:   ["POPL"]
+      PLDI:   ["PLDI"]
+      ICFP:   ["ICFP"]
+      OOPSLA: ["OOPSLA", "OOPSLA1", "OOPSLA2"]
+
+  # Venues that still publish through LNCS-style proceedings.
+  # Fetched via https://dblp.org/db/<stream>/<slug><year><suffix>.xml
+  # where <slug> is the last segment of <stream>.
+  confs:
     - name: ESOP
-      queries:
-        - "stream:conf/esop"
+      stream: conf/esop
+      # ESOP frequently splits across several LNCS volumes; we probe
+      # base -> -1 -> -2 -> -3 and stop at the first 404.
+      split_suffixes: ["", "-1", "-2", "-3"]
     - name: ECOOP
-      queries:
-        - "stream:conf/ecoop"
+      stream: conf/ecoop
+      split_suffixes: [""]
 
 crossref:
   enabled: false              # opt-in: enable only if you want DOI enrichment
