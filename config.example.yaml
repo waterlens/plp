@@ -1,0 +1,109 @@
+# plp configuration
+# See README.md for a description of each field.
+
+db_path: plp.sqlite
+
+output:
+  markdown_path: out/papers.md
+  json_path: out/papers.json
+
+arxiv:
+  enabled: true
+  categories:
+    - cs.PL
+  page_size: 100
+  max_pages: 10
+  refresh_window_days: 120
+  request_delay_seconds: 3.0
+
+dblp:
+  enabled: true
+  refresh_window_years: 3
+  page_size: 1000
+  max_pages: 5
+  request_delay_seconds: 2.0
+  # year_min/year_max override refresh_window_years when set
+  # year_min: 2022
+  # year_max: 2025
+  venues:
+    - name: POPL
+      queries:
+        - "stream:conf/popl"
+        - "stream:journals/pacmpl number:POPL"
+    - name: PLDI
+      queries:
+        - "stream:conf/pldi"
+        - "stream:journals/pacmpl number:PLDI"
+    - name: OOPSLA
+      queries:
+        - "stream:conf/oopsla"
+        - "stream:journals/pacmpl number:OOPSLA"
+        - "stream:journals/pacmpl number:OOPSLA1"
+        - "stream:journals/pacmpl number:OOPSLA2"
+    - name: ICFP
+      queries:
+        - "stream:conf/icfp"
+        - "stream:journals/pacmpl number:ICFP"
+    - name: ESOP
+      queries:
+        - "stream:conf/esop"
+    - name: ECOOP
+      queries:
+        - "stream:conf/ecoop"
+
+crossref:
+  enabled: false              # opt-in: enable only if you want DOI enrichment
+  mailto: null                # set to your email for the Crossref "polite pool"
+  request_delay_seconds: 1.0
+  request_timeout_seconds: 30
+  cache_ttl_days: 30          # DOI metadata is stable; long TTL
+  search_cache_ttl_days: 3    # title searches expire faster
+  enrich_from_doi: true       # /works/{doi} lookups
+  search_by_title_fallback: false  # conservative: only enable if you need it
+  max_title_search_results: 3
+  max_retries: 2
+
+acm:
+  enabled: true
+  doi_prefixes:
+    - "10.1145/"
+  acm_url_hosts:
+    - "dl.acm.org"
+  crossref_member_id: "320"
+  emit_dl_url_when_doi_prefix_matches: true
+
+cache:
+  recent_ttl_seconds: 21600    # 6 hours
+  stable_ttl_seconds: 2592000  # 30 days
+  empty_ttl_seconds: 600       # 10 minutes
+
+classifier:
+  enabled: true
+  base_url: https://api.openai.com/v1
+  model: gpt-4o-mini
+  # api_key: sk-...    # prefer env var GPT_API_KEY
+  api_key_env: GPT_API_KEY
+  timeout_seconds: 60
+  max_retries: 2
+  structured_json_mode: true
+  temperature: 0.0
+  prompt_version: v1
+  retry_cooldown_seconds: 3600
+
+# The taxonomy; classifier must pick the primary label from this list.
+taxonomy:
+  - { label: type-systems,           description: "Type theory, type inference, refinement/dependent types, effect systems." }
+  - { label: semantics,              description: "Operational/denotational/axiomatic semantics, equational theories." }
+  - { label: program-logics,         description: "Hoare, separation, concurrent separation, relational logics." }
+  - { label: verification,           description: "Proof-based verification, interactive provers, certified software." }
+  - { label: program-analysis,       description: "Static/dynamic analysis, abstract interpretation, dataflow." }
+  - { label: compilers,              description: "Compilation, IRs, optimization, code generation, JITs." }
+  - { label: runtime-systems,        description: "GC, memory management, VMs, scheduling, runtime layers." }
+  - { label: program-synthesis,      description: "Inductive/deductive synthesis, sketching, repair." }
+  - { label: concurrency,            description: "Concurrency, parallelism, weak memory, distributed semantics." }
+  - { label: security,               description: "Language-based security, info-flow, sandboxing, crypto-in-language." }
+  - { label: databases-and-languages,description: "Query languages, FRP-over-data, language-integrated queries." }
+  - { label: probabilistic-programming, description: "Probabilistic languages, inference, Bayesian semantics." }
+  - { label: language-design,        description: "New languages, DSLs, macro systems, meta-programming." }
+  - { label: software-engineering,   description: "PL-adjacent SE: testing, fuzzing, refactoring, empirical studies." }
+  - { label: uncategorized,          description: "Not clearly PL, or insufficient information to classify." }

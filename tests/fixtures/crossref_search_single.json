@@ -1,0 +1,19 @@
+{
+  "status": "ok",
+  "message-type": "work-list",
+  "message": {
+    "items": [
+      {
+        "DOI": "10.1145/abcd.1234",
+        "URL": "https://doi.org/10.1145/abcd.1234",
+        "member": "320",
+        "publisher": "Association for Computing Machinery",
+        "container-title": ["Proc. ACM Program. Lang."],
+        "type": "journal-article",
+        "title": ["A Linear Type System for Foo"],
+        "published-online": {"date-parts": [[2024, 1, 5]]},
+        "issued": {"date-parts": [[2024]]}
+      }
+    ]
+  }
+}

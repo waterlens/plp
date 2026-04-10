@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# uv / virtualenvs
+.venv/
+venv/
+.env
+
+# plp runtime artifacts
+plp.sqlite
+plp.sqlite-journal
+plp.sqlite-wal
+plp.sqlite-shm
+out/
+
+# plp config may contain an API key
+plp.yaml
+config.yaml
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

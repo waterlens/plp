@@ -1,0 +1,22 @@
+{
+  "status": "ok",
+  "message-type": "work",
+  "message": {
+    "DOI": "10.1145/abcd.1234",
+    "URL": "https://doi.org/10.1145/abcd.1234",
+    "member": "320",
+    "publisher": "Association for Computing Machinery",
+    "container-title": ["Proc. ACM Program. Lang."],
+    "short-container-title": ["PACMPL"],
+    "type": "journal-article",
+    "title": ["A Linear Type System for Foo"],
+    "author": [
+      {"given": "Alice", "family": "Example"},
+      {"given": "Bob", "family": "Example"}
+    ],
+    "published-online": {"date-parts": [[2024, 1, 5]]},
+    "issued": {"date-parts": [[2024, 1]]},
+    "indexed": {"date-time": "2024-06-01T00:00:00Z"},
+    "abstract": "<jats:p>We present a <jats:italic>linear type system</jats:italic> for Foo that guarantees resource safety &amp; memory safety.</jats:p>"
+  }
+}

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+  <title>arXiv Query: search_query=cat:cs.PL</title>
+  <opensearch:totalResults>2</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <opensearch:itemsPerPage>2</opensearch:itemsPerPage>
+  <entry>
+    <id>http://arxiv.org/abs/2401.00001v2</id>
+    <updated>2024-01-02T00:00:00Z</updated>
+    <published>2024-01-01T00:00:00Z</published>
+    <title>A Linear Type System for Foo</title>
+    <summary>We present a linear type system for language Foo that guarantees certain resource safety properties.</summary>
+    <author><name>Alice Example</name></author>
+    <author><name>Bob Example</name></author>
+    <arxiv:doi>10.1145/abcd.1234</arxiv:doi>
+    <link href="http://arxiv.org/abs/2401.00001v2" rel="alternate" type="text/html"/>
+    <link title="pdf" href="http://arxiv.org/pdf/2401.00001v2" rel="related" type="application/pdf"/>
+    <arxiv:primary_category term="cs.PL" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.PL" scheme="http://arxiv.org/schemas/atom"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2312.00123v1</id>
+    <updated>2023-12-01T00:00:00Z</updated>
+    <published>2023-12-01T00:00:00Z</published>
+    <title>Compilers Without Tears</title>
+    <summary>An accessible tour of compilation techniques.</summary>
+    <author><name>Carol Example</name></author>
+    <link href="http://arxiv.org/abs/2312.00123v1" rel="alternate" type="text/html"/>
+    <link title="pdf" href="http://arxiv.org/pdf/2312.00123v1" rel="related" type="application/pdf"/>
+    <arxiv:primary_category term="cs.PL" scheme="http://arxiv.org/schemas/atom"/>
+  </entry>
+</feed>
