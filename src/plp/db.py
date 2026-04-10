@@ -988,6 +988,30 @@ def stats(
     }
 
 
+def dblp_dump_status(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Return a summary of the DBLP dump / ingestion state."""
+    dump = load_source_checkpoint(conn, "dblp", "dump")
+    ingestion = load_source_checkpoint(conn, "dblp", "ingestion")
+    dump_path = dump.get("path") if dump else None
+    dump_exists = bool(dump_path) and Path(dump_path).exists() if dump_path else False
+    dblp_papers = conn.execute(
+        "SELECT COUNT(*) FROM papers WHERE sources LIKE '%\"dblp\"%'"
+    ).fetchone()[0]
+    return {
+        "dump_exists": dump_exists,
+        "dump_path": dump_path,
+        "dump_size": dump.get("size") if dump else None,
+        "dump_sha256": (dump.get("sha256") or "")[:16] if dump else None,
+        "dump_etag": dump.get("etag") if dump else None,
+        "downloaded_at": dump.get("downloaded_at") if dump else None,
+        "checked_at": dump.get("checked_at") if dump else None,
+        "ingestion_hash": (ingestion.get("hash") or "")[:16] if ingestion else None,
+        "ingested_count": ingestion.get("papers_ingested") if ingestion else None,
+        "ingested_at": ingestion.get("completed_at") if ingestion else None,
+        "papers_in_db": dblp_papers,
+    }
+
+
 def _empty_stats() -> dict[str, Any]:
     return {
         "papers": 0,

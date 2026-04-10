@@ -1,7 +1,8 @@
 from pathlib import Path
 
-from plp.config import DblpConfig, DblpConfVenue, DblpPacmplConfig
-from plp.sources import arxiv, dblp
+from plp.config import DblpPacmplConfig
+from plp.sources import arxiv
+from plp.sources.dblp import api as dblp_api
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -30,7 +31,7 @@ def test_arxiv_parse_feed():
 
 def test_dblp_parse_pacmpl_bht_xml():
     text = (FIXTURES / "dblp_pacmpl_sample.xml").read_text(encoding="utf-8")
-    pubs = dblp.parse_bht_xml(text)
+    pubs = dblp_api.parse_bht_xml(text)
     # 4 <article> elements in the fixture.
     assert len(pubs) == 4
     first = pubs[0]
@@ -55,7 +56,7 @@ def test_dblp_parse_pacmpl_bht_xml():
 
 def test_dblp_parse_conf_bht_xml():
     text = (FIXTURES / "dblp_conf_sample.xml").read_text(encoding="utf-8")
-    pubs = dblp.parse_bht_xml(text)
+    pubs = dblp_api.parse_bht_xml(text)
     assert len(pubs) == 2
     first = pubs[0]
     assert first.kind == "inproceedings"
@@ -69,8 +70,8 @@ def test_dblp_parse_conf_bht_xml():
 
 def test_dblp_raw_to_record_stamps_venue_and_sources():
     text = (FIXTURES / "dblp_pacmpl_sample.xml").read_text(encoding="utf-8")
-    pubs = dblp.parse_bht_xml(text)
-    rec = dblp.raw_to_record(pubs[0], venue_label="POPL")
+    pubs = dblp_api.parse_bht_xml(text)
+    rec = dblp_api.raw_to_record(pubs[0], venue_label="POPL")
     assert rec.venue == "POPL"
     assert rec.dblp_key == "journals/pacmpl/BergstrasserGLZ24"
     assert rec.doi == "10.1145/3632843"
@@ -84,26 +85,26 @@ def test_dblp_raw_to_record_stamps_venue_and_sources():
 def test_dblp_pacmpl_section_venue_mapping():
     cfg = DblpPacmplConfig()
     # Default sections map OOPSLA/OOPSLA1/OOPSLA2 all to "OOPSLA".
-    assert dblp._match_venue_for_number("OOPSLA2", cfg.sections) == "OOPSLA"
-    assert dblp._match_venue_for_number("POPL", cfg.sections) == "POPL"
-    assert dblp._match_venue_for_number("SAS", cfg.sections) is None
+    assert dblp_api._match_venue_for_number("OOPSLA2", cfg.sections) == "OOPSLA"
+    assert dblp_api._match_venue_for_number("POPL", cfg.sections) == "POPL"
+    assert dblp_api._match_venue_for_number("SAS", cfg.sections) is None
     # Unknown / None fall through.
-    assert dblp._match_venue_for_number(None, cfg.sections) is None
+    assert dblp_api._match_venue_for_number(None, cfg.sections) is None
 
 
 def test_dblp_pacmpl_volume_range():
     cfg = DblpPacmplConfig(first_volume=1, first_year=2017)
-    rng = dblp._pacmpl_volume_range(cfg, year_min=2022, year_max=2024)
+    rng = dblp_api._pacmpl_volume_range(cfg, year_min=2022, year_max=2024)
     assert list(rng) == [6, 7, 8]
 
 
 def test_dblp_slug_from_stream():
-    assert dblp._slug_from_stream("conf/esop") == "esop"
-    assert dblp._slug_from_stream("conf/esop/") == "esop"
-    assert dblp._slug_from_stream("journals/pacmpl") == "pacmpl"
+    assert dblp_api._slug_from_stream("conf/esop") == "esop"
+    assert dblp_api._slug_from_stream("conf/esop/") == "esop"
+    assert dblp_api._slug_from_stream("journals/pacmpl") == "pacmpl"
 
 
 def test_dblp_parse_bad_xml_returns_empty():
-    assert dblp.parse_bht_xml("not xml") == []
+    assert dblp_api.parse_bht_xml("not xml") == []
     # Well-formed XML with no article/inproceedings → empty list.
-    assert dblp.parse_bht_xml("<bht><h1>empty</h1></bht>") == []
+    assert dblp_api.parse_bht_xml("<bht><h1>empty</h1></bht>") == []

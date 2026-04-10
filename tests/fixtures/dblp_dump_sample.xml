@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<dblp>
+<article key="journals/pacmpl/BergstrasserGLZ24" mdate="2025-01-19">
+<author>Pascal Bergstr&auml;&szlig;er</author>
+<author>Moses Ganardi</author>
+<author>Anthony W. Lin</author>
+<title>Ramsey Quantifiers in Linear Arithmetics.</title>
+<pages>1-32</pages>
+<year>2024</year>
+<volume>8</volume>
+<journal>Proc. ACM Program. Lang.</journal>
+<number>POPL</number>
+<ee>https://doi.org/10.1145/3632843</ee>
+<ee>https://www.wikidata.org/entity/Q130972766</ee>
+<url>db/journals/pacmpl/pacmpl8.html#BergstrasserGLZ24</url>
+</article>
+<article key="journals/pacmpl/FooBarOOPSLA2_24" mdate="2025-01-19">
+<author>Alice Foo</author>
+<author>Bob Bar</author>
+<title>Effect handlers as deepest handlers.</title>
+<year>2024</year>
+<journal>Proc. ACM Program. Lang.</journal>
+<number>OOPSLA2</number>
+<ee>https://doi.org/10.1145/oopsla2.9999</ee>
+<url>db/journals/pacmpl/pacmpl8.html#FooBarOOPSLA2_24</url>
+</article>
+<inproceedings key="conf/esop/QuuxZ24" mdate="2025-01-19">
+<author>Carol Quux</author>
+<title>Typed R&#233;servoir on ESOP.</title>
+<pages>42-63</pages>
+<year>2024</year>
+<booktitle>ESOP (2)</booktitle>
+<ee>https://doi.org/10.1007/978-3-031-abcde-f_3</ee>
+<url>db/conf/esop/esop2024-2.html#QuuxZ24</url>
+</inproceedings>
+<inproceedings key="conf/ecoop/NopeQ22" mdate="2025-01-19">
+<author>Dave Nope</author>
+<title>A paper from 2022 that should be filtered out.</title>
+<year>2022</year>
+<booktitle>ECOOP</booktitle>
+<ee>https://doi.org/10.4230/LIPIcs.ECOOP.2022.1</ee>
+<url>db/conf/ecoop/ecoop2022.html#NopeQ22</url>
+</inproceedings>
+<inproceedings key="conf/sas/AnonymousS24" mdate="2025-01-19">
+<author>Eve Anonymous</author>
+<title>An unrelated SAS paper.</title>
+<year>2024</year>
+<booktitle>SAS</booktitle>
+<ee>https://doi.org/10.1007/978-3-031-00000-0_9</ee>
+<url>db/conf/sas/sas2024.html#AnonymousS24</url>
+</inproceedings>
+<www key="homepages/noise/404" mdate="2025-01-19">
+<author>Unrelated WWW record</author>
+<title>homepage</title>
+</www>
+</dblp>

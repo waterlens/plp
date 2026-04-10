@@ -20,6 +20,7 @@ plp.sqlite-journal
 plp.sqlite-wal
 plp.sqlite-shm
 out/
+dblp_data/
 
 # plp config may contain an API key
 plp.yaml

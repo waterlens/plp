@@ -222,8 +222,18 @@ def render_fetch(result: dict[str, Any]) -> None:
             note_parts.append(f"volumes={data['volumes_fetched']}")
         if "volumes_missing" in data:
             note_parts.append(f"missing={data['volumes_missing']}")
+        if "mode" in data:
+            note_parts.append(f"mode={data['mode']}")
+        if "dump_state" in data:
+            note_parts.append(f"dump={data['dump_state']}")
+        if "records_considered" in data:
+            note_parts.append(f"scanned={data['records_considered']}")
+        if "skipped_ingestion" in data and data["skipped_ingestion"]:
+            note_parts.append("skipped_ingestion=1")
         if "papers_seen" in data:
             note_parts.append(f"seen={data['papers_seen']}")
+        if "elapsed_seconds" in data:
+            note_parts.append(f"elapsed={data['elapsed_seconds']}s")
         reason = data.get("stopped_reason")
         if reason:
             note_parts.append(f"reason={reason}")
@@ -396,6 +406,41 @@ def render_stats(payload: dict[str, Any]) -> None:
                 typer.secho("  " + err[:60], fg=C_ERR)
             else:
                 typer.echo("")
+
+    dblp_dump = payload.get("dblp_dump") or {}
+    if dblp_dump:
+        heading("DBLP dump")
+        size = dblp_dump.get("dump_size")
+        size_str = f"{(size or 0) / (1024 * 1024):.1f} MiB" if size else "(none)"
+        pairs: list[tuple[str, Any, Optional[str]]] = [
+            ("path", dblp_dump.get("dump_path") or "(none)", C_INFO),
+            ("size", size_str, C_INFO),
+            ("sha256", dblp_dump.get("dump_sha256") or "(none)", C_MUTED),
+            ("etag", dblp_dump.get("dump_etag") or "(none)", C_MUTED),
+            ("downloaded", dblp_dump.get("downloaded_at") or "(none)", C_MUTED),
+            ("checked", dblp_dump.get("checked_at") or "(none)", C_MUTED),
+            (
+                "papers in db",
+                _fmt_int(dblp_dump.get("papers_in_db", 0)),
+                source_color("dblp") or C_ACCENT,
+            ),
+            (
+                "last ingested",
+                _fmt_int(dblp_dump.get("ingested_count", 0))
+                + (
+                    f" at {dblp_dump['ingested_at']}"
+                    if dblp_dump.get("ingested_at")
+                    else ""
+                ),
+                C_OK if dblp_dump.get("ingested_count") else C_MUTED,
+            ),
+            (
+                "ingestion hash",
+                dblp_dump.get("ingestion_hash") or "(none)",
+                C_MUTED,
+            ),
+        ]
+        kv_block(pairs)
 
     if runs:
         heading("Recent runs")

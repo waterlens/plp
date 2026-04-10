@@ -45,12 +45,10 @@ DEFAULT_DBLP_PACMPL_SECTIONS: dict[str, list[str]] = {
 
 DEFAULT_DBLP_CONFS: list[dict[str, Any]] = [
     # Venues that still publish through traditional LNCS-style
-    # proceedings, not PACMPL.
+    # proceedings, not PACMPL. Used by the ``api`` fallback mode only.
     {
         "name": "ESOP",
         "stream": "conf/esop",
-        # ESOP frequently splits across multiple LNCS volumes; try the
-        # base filename first, then -1 / -2 / -3 suffixes.
         "split_suffixes": ["", "-1", "-2", "-3"],
     },
     {
@@ -58,6 +56,24 @@ DEFAULT_DBLP_CONFS: list[dict[str, Any]] = [
         "stream": "conf/ecoop",
         "split_suffixes": [""],
     },
+]
+
+
+DEFAULT_DBLP_DUMP_VENUES: list[dict[str, Any]] = [
+    # Match rules used by dump-mode ingestion to classify a DBLP record:
+    #
+    # - ``key_prefixes``: applied to ``<inproceedings>``/``<article>``
+    #   element keys. Any DBLP key that starts with one of these
+    #   prefixes is tagged with the named venue.
+    # - ``pacmpl_numbers``: for ``<article>`` elements whose
+    #   ``<journal>`` is "Proc. ACM Program. Lang.", we match the
+    #   ``<number>`` element against this list.
+    {"name": "POPL", "key_prefixes": ["conf/popl/"], "pacmpl_numbers": ["POPL"]},
+    {"name": "PLDI", "key_prefixes": ["conf/pldi/"], "pacmpl_numbers": ["PLDI"]},
+    {"name": "OOPSLA", "key_prefixes": ["conf/oopsla/"], "pacmpl_numbers": ["OOPSLA", "OOPSLA1", "OOPSLA2"]},
+    {"name": "ICFP", "key_prefixes": ["conf/icfp/"], "pacmpl_numbers": ["ICFP"]},
+    {"name": "ESOP", "key_prefixes": ["conf/esop/"], "pacmpl_numbers": []},
+    {"name": "ECOOP", "key_prefixes": ["conf/ecoop/"], "pacmpl_numbers": []},
 ]
 
 
@@ -76,10 +92,8 @@ class ArxivConfig:
 class DblpPacmplConfig:
     """Mapping between PACMPL volumes and the venues they carry.
 
-    ``first_volume`` at ``first_year``; each subsequent volume bumps the
-    year by one. ``sections`` maps the user-visible venue label to a
-    list of ``<number>`` values found inside the PACMPL volume XML
-    (POPL, PLDI, ICFP, OOPSLA, OOPSLA1, OOPSLA2, ...).
+    Used by the API-fallback mode only. Dump mode reads ``<number>``
+    directly from each article via ``DblpVenueRule.pacmpl_numbers``.
     """
 
     enabled: bool = True
@@ -92,11 +106,7 @@ class DblpPacmplConfig:
 
 @dataclass
 class DblpConfVenue:
-    """A conference that publishes through LNCS-style proceedings.
-
-    Fetched via ``https://dblp.org/db/<stream>/<slug><year><suffix>.xml``
-    where ``slug`` is the last path component of ``stream`` (``conf/esop`` → ``esop``).
-    """
+    """A conference fetched via the API-fallback mode's per-volume XML endpoints."""
 
     name: str = ""
     stream: str = ""
@@ -104,20 +114,80 @@ class DblpConfVenue:
 
 
 @dataclass
-class DblpConfig:
-    enabled: bool = True
-    # Effective year range: ``[year_min, year_max]`` if both set,
-    # otherwise ``[current_year - refresh_window_years + 1, current_year]``.
-    year_min: Optional[int] = None
-    year_max: Optional[int] = None
-    refresh_window_years: int = 3
-    request_delay_seconds: float = 3.0
-    request_timeout_seconds: float = 60.0
-    base_url: str = "https://dblp.org"
+class DblpApiFallbackConfig:
+    """Settings specific to ``dblp.mode == "api"``.
+
+    Preserved for users who want to keep the network-chatty BHT fetcher
+    as a fallback when they can't afford the full-dump download.
+    """
+
     pacmpl: DblpPacmplConfig = field(default_factory=DblpPacmplConfig)
     confs: list[DblpConfVenue] = field(
         default_factory=lambda: [DblpConfVenue(**c) for c in DEFAULT_DBLP_CONFS]
     )
+    refresh_window_years: int = 3
+    request_delay_seconds: float = 3.0
+    request_timeout_seconds: float = 60.0
+    base_url: str = "https://dblp.org"
+
+
+@dataclass
+class DblpVenueRule:
+    """Venue classification rule used by dump-mode ingestion.
+
+    A DBLP record is classified as this venue when either:
+
+    - its DBLP key starts with any of ``key_prefixes``, or
+    - it is a PACMPL article whose ``<number>`` is in
+      ``pacmpl_numbers``.
+    """
+
+    name: str = ""
+    key_prefixes: list[str] = field(default_factory=list)
+    pacmpl_numbers: list[str] = field(default_factory=list)
+
+
+@dataclass
+class DblpConfig:
+    """DBLP ingestion settings.
+
+    ``mode`` picks the backend:
+
+    - ``"dump"`` (default) — download DBLP's official XML dataset once,
+      cache it locally, and stream-parse it. Far fewer HTTP requests
+      and no reliance on per-venue-per-year search endpoints.
+    - ``"api"`` — fallback: per-volume BHT XML via
+      ``https://dblp.org/db/...``. Kept for users who can't afford the
+      full-dump download.
+    """
+
+    enabled: bool = True
+    mode: str = "dump"
+
+    # -- dump mode ---------------------------------------------------------
+    dump_url: str = "https://dblp.org/xml/dblp.xml.gz"
+    dtd_url: str = "https://dblp.org/xml/dblp.dtd"
+    local_xml_gz_path: str = "dblp_data/dblp.xml.gz"
+    # If set, ``local_xml_path`` is read directly (useful for
+    # pre-uncompressed dumps or test fixtures). Leave ``None`` to
+    # stream-decompress from ``local_xml_gz_path``.
+    local_xml_path: Optional[str] = None
+    local_dtd_path: str = "dblp_data/dblp.dtd"
+    refresh_ttl_days: int = 30
+    force_download: bool = False
+    request_timeout_seconds: float = 300.0
+
+    # -- shared across modes -----------------------------------------------
+    # Dump mode consults ``venues`` directly; API mode consults
+    # ``api.pacmpl.sections`` + ``api.confs``.
+    venues: list[DblpVenueRule] = field(
+        default_factory=lambda: [DblpVenueRule(**v) for v in DEFAULT_DBLP_DUMP_VENUES]
+    )
+    year_from: Optional[int] = None  # inclusive; None → no lower bound
+    year_to: Optional[int] = None    # inclusive; None → current year
+
+    # -- api fallback ------------------------------------------------------
+    api: DblpApiFallbackConfig = field(default_factory=DblpApiFallbackConfig)
 
 
 @dataclass
@@ -227,11 +297,15 @@ def load_config(path: str | Path) -> Config:
         raise ValueError(f"Config root must be a mapping, got {type(data).__name__}")
     _merge(cfg, data)
     # ``_merge`` leaves list-of-dicts values as raw dicts; coerce
-    # ``dblp.confs`` into proper dataclass instances so downstream code
-    # can access ``conf.name`` etc.
-    cfg.dblp.confs = [
+    # dump-mode venue rules and api-mode confs into proper dataclass
+    # instances so downstream code can access fields by attribute.
+    cfg.dblp.venues = [
+        v if isinstance(v, DblpVenueRule) else DblpVenueRule(**v)
+        for v in cfg.dblp.venues
+    ]
+    cfg.dblp.api.confs = [
         c if isinstance(c, DblpConfVenue) else DblpConfVenue(**c)
-        for c in cfg.dblp.confs
+        for c in cfg.dblp.api.confs
     ]
     return cfg
 
@@ -256,40 +330,74 @@ arxiv:
 
 dblp:
   enabled: true
-  refresh_window_years: 3
-  request_delay_seconds: 3.0
-  request_timeout_seconds: 60
-  # year_min/year_max override refresh_window_years when set
-  # year_min: 2022
-  # year_max: 2026
+  mode: dump              # "dump" (default) or "api" fallback — see README
 
-  # PACMPL is the journal form of POPL/PLDI/ICFP/OOPSLA (2017 onward).
-  # PACMPL volume 1 == 2017; each subsequent volume bumps the year by 1.
-  pacmpl:
-    enabled: true
-    first_volume: 1
-    first_year: 2017
-    # Venue label -> the <number> values in the volume XML that count
-    # as that venue. OOPSLA moved from a single section to OOPSLA1/2
-    # once it became biannual.
-    sections:
-      POPL:   ["POPL"]
-      PLDI:   ["PLDI"]
-      ICFP:   ["ICFP"]
-      OOPSLA: ["OOPSLA", "OOPSLA1", "OOPSLA2"]
+  # -- dump mode ---------------------------------------------------------
+  # DBLP publishes its full dataset as a single gzipped XML. We download
+  # it once, cache it locally, and stream-parse it. ~600 MB compressed,
+  # ~5 GB uncompressed — check your disk before enabling.
+  dump_url: https://dblp.org/xml/dblp.xml.gz
+  dtd_url:  https://dblp.org/xml/dblp.dtd
+  local_xml_gz_path: dblp_data/dblp.xml.gz
+  local_dtd_path:    dblp_data/dblp.dtd
+  # If you pre-uncompress the dump you can point local_xml_path at the
+  # plain XML; otherwise leave it null and we stream from the .gz.
+  local_xml_path: null
+  refresh_ttl_days: 30
+  force_download: false
+  request_timeout_seconds: 300
 
-  # Venues that still publish through LNCS-style proceedings.
-  # Fetched via https://dblp.org/db/<stream>/<slug><year><suffix>.xml
-  # where <slug> is the last segment of <stream>.
-  confs:
+  # Year filter applied during dump ingestion. Leave both null to
+  # ingest every record that matches a venue rule.
+  year_from: 2020
+  year_to: null   # null → current year
+
+  # Dump-mode venue classification rules. Each record is tagged with
+  # the first venue whose rule it matches.
+  venues:
+    - name: POPL
+      key_prefixes: ["conf/popl/"]
+      pacmpl_numbers: ["POPL"]
+    - name: PLDI
+      key_prefixes: ["conf/pldi/"]
+      pacmpl_numbers: ["PLDI"]
+    - name: OOPSLA
+      key_prefixes: ["conf/oopsla/"]
+      pacmpl_numbers: ["OOPSLA", "OOPSLA1", "OOPSLA2"]
+    - name: ICFP
+      key_prefixes: ["conf/icfp/"]
+      pacmpl_numbers: ["ICFP"]
     - name: ESOP
-      stream: conf/esop
-      # ESOP frequently splits across several LNCS volumes; we probe
-      # base -> -1 -> -2 -> -3 and stop at the first 404.
-      split_suffixes: ["", "-1", "-2", "-3"]
+      key_prefixes: ["conf/esop/"]
+      pacmpl_numbers: []
     - name: ECOOP
-      stream: conf/ecoop
-      split_suffixes: [""]
+      key_prefixes: ["conf/ecoop/"]
+      pacmpl_numbers: []
+
+  # -- api fallback mode -------------------------------------------------
+  # Only consulted when mode == "api". Issues per-volume BHT XML GETs
+  # against https://dblp.org/db/... — more network traffic than dump
+  # mode but needs no local storage.
+  api:
+    refresh_window_years: 3
+    request_delay_seconds: 3.0
+    request_timeout_seconds: 60
+    pacmpl:
+      enabled: true
+      first_volume: 1
+      first_year: 2017
+      sections:
+        POPL:   ["POPL"]
+        PLDI:   ["PLDI"]
+        ICFP:   ["ICFP"]
+        OOPSLA: ["OOPSLA", "OOPSLA1", "OOPSLA2"]
+    confs:
+      - name: ESOP
+        stream: conf/esop
+        split_suffixes: ["", "-1", "-2", "-3"]
+      - name: ECOOP
+        stream: conf/ecoop
+        split_suffixes: [""]
 
 crossref:
   enabled: false              # opt-in: enable only if you want DOI enrichment

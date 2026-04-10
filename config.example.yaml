@@ -18,40 +18,74 @@ arxiv:
 
 dblp:
   enabled: true
-  refresh_window_years: 3
-  request_delay_seconds: 3.0
-  request_timeout_seconds: 60
-  # year_min/year_max override refresh_window_years when set
-  # year_min: 2022
-  # year_max: 2026
+  mode: dump              # "dump" (default) or "api" fallback — see README
 
-  # PACMPL is the journal form of POPL/PLDI/ICFP/OOPSLA (2017 onward).
-  # PACMPL volume 1 == 2017; each subsequent volume bumps the year by 1.
-  pacmpl:
-    enabled: true
-    first_volume: 1
-    first_year: 2017
-    # Venue label -> the <number> values in the volume XML that count
-    # as that venue. OOPSLA moved from a single section to OOPSLA1/2
-    # once it became biannual.
-    sections:
-      POPL:   ["POPL"]
-      PLDI:   ["PLDI"]
-      ICFP:   ["ICFP"]
-      OOPSLA: ["OOPSLA", "OOPSLA1", "OOPSLA2"]
+  # -- dump mode ---------------------------------------------------------
+  # DBLP publishes its full dataset as a single gzipped XML. We download
+  # it once, cache it locally, and stream-parse it. ~600 MB compressed,
+  # ~5 GB uncompressed — check your disk before enabling.
+  dump_url: https://dblp.org/xml/dblp.xml.gz
+  dtd_url:  https://dblp.org/xml/dblp.dtd
+  local_xml_gz_path: dblp_data/dblp.xml.gz
+  local_dtd_path:    dblp_data/dblp.dtd
+  # If you pre-uncompress the dump you can point local_xml_path at the
+  # plain XML; otherwise leave it null and we stream from the .gz.
+  local_xml_path: null
+  refresh_ttl_days: 30
+  force_download: false
+  request_timeout_seconds: 300
 
-  # Venues that still publish through LNCS-style proceedings.
-  # Fetched via https://dblp.org/db/<stream>/<slug><year><suffix>.xml
-  # where <slug> is the last segment of <stream>.
-  confs:
+  # Year filter applied during dump ingestion. Leave both null to
+  # ingest every record that matches a venue rule.
+  year_from: 2020
+  year_to: null   # null → current year
+
+  # Dump-mode venue classification rules. Each record is tagged with
+  # the first venue whose rule it matches.
+  venues:
+    - name: POPL
+      key_prefixes: ["conf/popl/"]
+      pacmpl_numbers: ["POPL"]
+    - name: PLDI
+      key_prefixes: ["conf/pldi/"]
+      pacmpl_numbers: ["PLDI"]
+    - name: OOPSLA
+      key_prefixes: ["conf/oopsla/"]
+      pacmpl_numbers: ["OOPSLA", "OOPSLA1", "OOPSLA2"]
+    - name: ICFP
+      key_prefixes: ["conf/icfp/"]
+      pacmpl_numbers: ["ICFP"]
     - name: ESOP
-      stream: conf/esop
-      # ESOP frequently splits across several LNCS volumes; we probe
-      # base -> -1 -> -2 -> -3 and stop at the first 404.
-      split_suffixes: ["", "-1", "-2", "-3"]
+      key_prefixes: ["conf/esop/"]
+      pacmpl_numbers: []
     - name: ECOOP
-      stream: conf/ecoop
-      split_suffixes: [""]
+      key_prefixes: ["conf/ecoop/"]
+      pacmpl_numbers: []
+
+  # -- api fallback mode -------------------------------------------------
+  # Only consulted when mode == "api". Issues per-volume BHT XML GETs
+  # against https://dblp.org/db/... — more network traffic than dump
+  # mode but needs no local storage.
+  api:
+    refresh_window_years: 3
+    request_delay_seconds: 3.0
+    request_timeout_seconds: 60
+    pacmpl:
+      enabled: true
+      first_volume: 1
+      first_year: 2017
+      sections:
+        POPL:   ["POPL"]
+        PLDI:   ["PLDI"]
+        ICFP:   ["ICFP"]
+        OOPSLA: ["OOPSLA", "OOPSLA1", "OOPSLA2"]
+    confs:
+      - name: ESOP
+        stream: conf/esop
+        split_suffixes: ["", "-1", "-2", "-3"]
+      - name: ECOOP
+        stream: conf/ecoop
+        split_suffixes: [""]
 
 crossref:
   enabled: false              # opt-in: enable only if you want DOI enrichment

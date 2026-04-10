@@ -141,6 +141,16 @@ def fetch(
         "--no-cache",
         help="Bypass the request cache for this run.",
     ),
+    force_download: bool = typer.Option(
+        False,
+        "--force-download",
+        help="(dblp dump mode) Re-download dblp.xml.gz even if the local copy is fresh.",
+    ),
+    reindex_dblp: bool = typer.Option(
+        False,
+        "--reindex-dblp",
+        help="(dblp dump mode) Re-parse the cached dump even if the ingestion hash matches.",
+    ),
 ) -> None:
     """Incrementally fetch papers from enabled sources into SQLite."""
     cfg = _load_config(config)
@@ -153,6 +163,8 @@ def fetch(
             cfg,
             sources=list(source) if source else None,
             refresh=refresh,
+            force_download=force_download,
+            reindex_dblp=reindex_dblp,
             stop_flag=stop_flag,
         )
     finally:
@@ -413,6 +425,7 @@ def stats(
         runs = conn.execute(
             "SELECT source, started_at, finished_at, status, inserted, updated, skipped, failed FROM fetch_runs ORDER BY id DESC LIMIT 5"
         ).fetchall()
+        dblp_dump = db.dblp_dump_status(conn)
     finally:
         conn.close()
     payload = {
@@ -420,6 +433,7 @@ def stats(
         "papers": s,
         "sources": [dict(r) for r in source_state_rows],
         "recent_runs": [dict(r) for r in runs],
+        "dblp_dump": dblp_dump,
     }
     _emit(payload, ui.render_stats)
 

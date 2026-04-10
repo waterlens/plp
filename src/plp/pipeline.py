@@ -121,6 +121,8 @@ def run_fetch(
     *,
     sources: Optional[list[str]] = None,
     refresh: bool = False,
+    force_download: bool = False,
+    reindex_dblp: bool = False,
     stop_flag: Optional[StopFlag] = None,
 ) -> dict[str, Any]:
     """Fetch from enabled sources. Each source runs independently so
@@ -214,11 +216,14 @@ def run_fetch(
         try:
             result = dblp.fetch(
                 cfg=cfg.dblp,
+                conn=conn,
                 cache=cache,
                 upsert=_make_upsert(conn, counters),
                 load_checkpoint=_load,
                 save_checkpoint=_save,
                 bypass_cache=refresh,
+                force_download=force_download,
+                reindex=reindex_dblp,
                 stop_event=stop_flag,
             )
             status = "interrupted" if result.stopped_reason == "interrupted" else "ok"
@@ -233,11 +238,11 @@ def run_fetch(
                 note=result.stopped_reason,
             )
             results["dblp"] = {
+                "mode": result.mode,
                 "stats": counters.__dict__,
-                "volumes_fetched": result.volumes_fetched,
-                "volumes_missing": result.volumes_missing,
                 "papers_seen": result.papers_seen,
                 "stopped_reason": result.stopped_reason,
+                **result.extras,
             }
         except Exception as e:  # noqa: BLE001
             log.exception("dblp fetch crashed: %s", e)

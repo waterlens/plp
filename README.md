@@ -120,14 +120,15 @@ Fetches are checkpointed per source/query in the `source_state` table:
   run is encountered, when the refresh window is exceeded, or when
   `max_pages` is reached. The newest id + published date are stored so
   subsequent runs only pull the sliver of new papers.
-- **DBLP** fetches one **volume XML per venue-year**, not search pages
-  (DBLP's publication search is full-text only and has no working
-  venue filter — see below). PACMPL volumes cover POPL/PLDI/ICFP/OOPSLA
-  from 2017 onward; LNCS-style venues like ESOP and ECOOP are fetched
-  per-year with split-suffix probing. Each successfully fetched volume
-  is upserted in its own transaction and written to `source_state` for
-  observability; stable older volumes are cached for 30 days so
-  re-runs are nearly free.
+- **DBLP** uses DBLP's **official full XML dataset dump** by default
+  (``dblp.mode: dump``). The dump is ~600 MB compressed / ~5 GB
+  uncompressed. `plp` downloads it once with a conditional GET
+  (ETag / Last-Modified) into `dblp_data/dblp.xml.gz`, stream-parses
+  it in bounded memory, and records an ingestion hash so repeat runs
+  skip the parse entirely when neither the dump nor the venue config
+  has changed. No repeated DBLP API calls in dump mode. A secondary
+  `api` mode is preserved for users who can't afford the download —
+  see [DBLP ingestion](#dblp-ingestion) below.
 
 Each successful paper is upserted in its own short SQLite transaction,
 so if the process dies mid-page the partial page is still persisted.
@@ -149,6 +150,158 @@ Network failures are **never** stored as valid cache entries; they
 raise and the fetcher preserves any already-committed work in the
 database. `fetch --refresh` / `fetch --no-cache` bypasses the cache
 for one run.
+
+## DBLP ingestion
+
+DBLP exposes its **entire database as a single gzipped XML file** —
+see <https://dblp.org/faq/1474679.html>. `plp` uses it as the primary
+DBLP source because:
+
+- **One HTTP request.** No repeated per-venue-per-year search calls,
+  no WAF-triggering bursts.
+- **DBLP's publication search has no working venue filter.**
+  `venue:`, `stream:`, and `toc:` prefixes all either return 0 hits
+  or full-text matches against unrelated papers. The dump is the
+  authoritative source.
+- **Fast re-runs.** The file is cached locally, `If-None-Match` /
+  `If-Modified-Since` let DBLP answer 304 on a hot cache, and an
+  ingestion hash lets `plp` skip re-parsing entirely when nothing
+  relevant has changed.
+
+### Disk expectations
+
+- `dblp.xml.gz`: ~**600 MB** compressed.
+- `dblp.xml`: ~**5 GB** uncompressed (`plp` does not materialize the
+  uncompressed form — it streams from the `.gz` directly via
+  `gzip.open`).
+- Default location: `dblp_data/` in the working directory (added to
+  `.gitignore`).
+
+### Download behavior
+
+```yaml
+dblp:
+  mode: dump                                  # default
+  dump_url: https://dblp.org/xml/dblp.xml.gz
+  dtd_url:  https://dblp.org/xml/dblp.dtd
+  local_xml_gz_path: dblp_data/dblp.xml.gz
+  local_dtd_path:    dblp_data/dblp.dtd
+  refresh_ttl_days: 30
+  force_download: false
+```
+
+On every `plp fetch --source dblp`:
+
+1. If the local file exists and was downloaded within
+   `refresh_ttl_days`, it's reused without touching the network.
+2. Otherwise `plp` issues a conditional GET
+   (`If-None-Match` + `If-Modified-Since` from the stored metadata).
+   - **304 Not Modified** → reuse the local file, refresh the
+     `checked_at` timestamp.
+   - **200** → stream the body into a sibling tempfile (`<path>.part`),
+     `os.fsync` it, then atomically `os.replace` it into place. A
+     crash mid-download never leaves the cached dump corrupted.
+3. The DTD is downloaded alongside the dump on a best-effort basis.
+   `plp` doesn't actually need it for parsing (HTML entities are
+   resolved via `html.entities.html5`), but having it on disk makes
+   the dump usable by other tools.
+4. Dump HTTP metadata (URL, size, sha256, ETag, Last-Modified,
+   downloaded_at) is recorded in `source_state` under
+   `dblp / dump`.
+
+### Streaming parse
+
+`plp` feeds one gzip line at a time to
+`xml.etree.ElementTree.XMLPullParser`, yields each completed
+`<article>` / `<inproceedings>` / `<phdthesis>` / `<mastersthesis>` as
+a plain-data `DumpRecord`, then clears the element **and removes it
+from the root's children list**. Memory stays bounded at `O(depth)`
+regardless of the dump size.
+
+Two subtleties:
+
+- **HTML entity resolution.** DBLP's XML uses entities like `&auml;`
+  that are defined in `dblp.dtd`. `plp` resolves them per-line via
+  `html.entities.html5` **while preserving the XML built-ins**
+  (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`) so the stream stays
+  well-formed for expat. Unknown entity names are left in place and
+  will surface as a clear parse error rather than silently producing
+  garbage.
+- **DOCTYPE line dropped.** The dump starts with
+  `<!DOCTYPE dblp SYSTEM "dblp.dtd">`. `plp` strips that declaration
+  before feeding the stream to expat (otherwise expat would try to
+  fetch the external DTD).
+
+### Venue filtering
+
+`dblp.venues` is a list of rules; each rule matches either a
+`<inproceedings>`/`<article>` by key-prefix or a PACMPL `<article>`
+by `<number>`:
+
+```yaml
+venues:
+  - name: POPL
+    key_prefixes: ["conf/popl/"]
+    pacmpl_numbers: ["POPL"]
+  - name: OOPSLA
+    key_prefixes: ["conf/oopsla/"]
+    pacmpl_numbers: ["OOPSLA", "OOPSLA1", "OOPSLA2"]
+  - name: ESOP
+    key_prefixes: ["conf/esop/"]
+    pacmpl_numbers: []
+  ...
+```
+
+The default config covers **POPL, PLDI, OOPSLA, ICFP, ESOP, ECOOP**
+and their PACMPL equivalents. SAS, VMCAI, and CPP are deliberately
+excluded. Add a rule with the matching `conf/<venue>/` key prefix to
+include them.
+
+`dblp.year_from` / `dblp.year_to` apply to every matched record.
+Leave both `null` to ingest everything that matches a venue rule.
+
+### Incrementality
+
+Two `source_state` rows track ingestion:
+
+- **`dblp / dump`** — download metadata.
+- **`dblp / ingestion`** — ingestion hash over
+  `(dump_identity, venue_config, year_range)` plus the last ingested
+  count and completion timestamp.
+
+When `plp fetch --source dblp` is run:
+
+- If the dump file on disk is fresh **and** the ingestion hash
+  matches the stored one, the parse is skipped entirely. `plp`
+  reports `reason=skipped` and `skipped_ingestion=1` in the fetch
+  summary.
+- If the dump ETag changed, the venue config changed, or the year
+  range changed, the hash stops matching and the parse runs again.
+  Paper upserts are idempotent, so re-ingestion never creates
+  duplicates.
+- An interrupted parse leaves the prior ingestion state untouched,
+  so the next run re-parses from the beginning of the dump. Already
+  committed papers stay committed.
+
+### CLI flags
+
+| Flag               | Effect |
+|--------------------|--------|
+| `--refresh`        | Bypass the request cache for this run. Also re-checks the conditional GET for the dump. |
+| `--force-download` | Re-download `dblp.xml.gz` even if the local copy is fresh. |
+| `--reindex-dblp`   | Re-parse the local dump even if the ingestion hash matches. |
+
+`plp stats` includes a **DBLP dump** section showing the local path,
+size, sha256 prefix, ETag, download/check timestamps, in-DB paper
+count, and the last ingestion hash + count.
+
+### API fallback mode
+
+If the full-dump download is genuinely prohibitive, set
+`dblp.mode: api` to use the older per-volume BHT XML fetcher, which
+only downloads the volumes you care about but issues many more HTTP
+requests and relies on `dblp.api.pacmpl` + `dblp.api.confs`
+configuration. Use dump mode when you can.
 
 ## Classification caching and invalidation
 
@@ -405,14 +558,20 @@ regenerate.
 
 ## Known limitations
 
-- **DBLP fetch requires a per-venue URL plan, not a search query.**
-  The `dblp.pacmpl` block enumerates PACMPL volume numbers (1→N, each
-  mapping to a year) and the `<number>` values (`POPL`, `PLDI`, `ICFP`,
-  `OOPSLA`, `OOPSLA1`, `OOPSLA2`) that count as each venue. The
-  `dblp.confs` block lists non-PACMPL venues (ESOP, ECOOP, legacy
-  proceedings) fetched as `db/<stream>/<slug><year>[<suffix>].xml`.
-  Legacy search-query configs from early `plp` versions no longer
-  apply — rerun `plp init-config` if your config still uses them.
+- **DBLP dump download is ~600 MB.** Dump mode is the default because
+  it's dramatically more reliable than repeated API calls, but the
+  one-time download isn't free. Set `dblp.mode: api` to use the
+  per-volume BHT XML fetcher instead, or pre-populate
+  `dblp_data/dblp.xml.gz` out-of-band (e.g., from a shared cache).
+- **Venue aliases / PACMPL-style records need explicit rules.**
+  DBLP's per-record metadata is sometimes surprising: OOPSLA moved
+  from a single `OOPSLA` number to `OOPSLA1`/`OOPSLA2` once it went
+  biannual; ICFP papers live under `Proc. ACM Program. Lang.` with
+  `<number>ICFP</number>`; pre-2017 conference proceedings still use
+  `conf/<venue>/<venue><year>`. The default `dblp.venues` rules
+  cover all the common cases for the six PL venues, but venues added
+  by the user need a rule with the correct `key_prefixes` and
+  `pacmpl_numbers` entries.
 - **Crossref metadata can be incomplete.** Some DOIs lack `member`,
   `publisher`, `container-title`, or `abstract`. ACM detection falls
   back to the `10.1145/` prefix, and classification of DBLP-only
@@ -434,10 +593,9 @@ regenerate.
   nothing at all; classification falls back to title + venue + year
   when neither is present.
 - **DBLP publication search has no venue filter.** `venue:`, `stream:`,
-  and `toc:` prefixes don't actually scope the result set — they
-  either return 0 hits or full-text matches against unrelated papers.
-  This is why `plp` skips the search API entirely and goes directly
-  to the per-volume BHT XML endpoints under `https://dblp.org/db/...`.
+  and `toc:` prefixes don't actually scope the result set. This is
+  why `plp` skips the search API entirely and uses the official XML
+  dump (default) or per-volume BHT XML endpoints (api fallback).
 - **SAS, VMCAI, CPP are excluded by default** per spec. Add them to
   `dblp.venues` if you want them.
 - **OpenAlex / Semantic Scholar enrichment is not implemented.** The
@@ -461,7 +619,10 @@ Relevant modules:
 - `src/plp/normalize.py` — title/id normalization & dedup key rules
 - `src/plp/cache.py` — request cache with TTL
 - `src/plp/sources/arxiv.py` — arXiv Atom fetcher
-- `src/plp/sources/dblp.py` — DBLP JSON fetcher
+- `src/plp/sources/dblp/` — DBLP package
+  - `dump.py` — default: full XML dump download + streaming parse
+  - `api.py` — fallback: per-volume BHT XML fetcher
+  - `__init__.py` — mode dispatcher
 - `src/plp/sources/crossref.py` — Crossref enricher (DOI + title search)
 - `src/plp/acm.py` — ACM DL indexer (no HTML scraping)
 - `src/plp/views.py` — view modes (latest/arxiv/venues/acm/topics/uncategorized)

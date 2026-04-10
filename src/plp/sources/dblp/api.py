@@ -46,12 +46,16 @@ from typing import Any, Callable, Iterator, Optional
 import httpx
 
 from plp.cache import RequestCache
-from plp.config import DblpConfig, DblpConfVenue, DblpPacmplConfig
+from plp.config import (
+    DblpApiFallbackConfig,
+    DblpConfVenue,
+    DblpPacmplConfig,
+)
 from plp.models import PaperRecord
 from plp.normalize import normalize_dblp_key, normalize_doi
 
 
-log = logging.getLogger("plp.dblp")
+log = logging.getLogger("plp.dblp.api")
 
 
 # ---------------------------------------------------------------------------
@@ -273,14 +277,19 @@ def _fetch_bht(
     return body, False, resp.status_code
 
 
-def _effective_year_range(cfg: DblpConfig) -> tuple[int, int]:
+def _effective_year_range(
+    cfg: DblpApiFallbackConfig,
+    *,
+    year_from: Optional[int],
+    year_to: Optional[int],
+) -> tuple[int, int]:
     current_year = datetime.now(timezone.utc).year
-    if cfg.year_min is None and cfg.year_max is None:
+    if year_from is None and year_to is None:
         y_min = current_year - max(0, cfg.refresh_window_years) + 1
         y_max = current_year
     else:
-        y_min = cfg.year_min if cfg.year_min is not None else 1970
-        y_max = cfg.year_max if cfg.year_max is not None else current_year
+        y_min = year_from if year_from is not None else 1970
+        y_max = year_to if year_to is not None else current_year
     return y_min, y_max
 
 
@@ -311,7 +320,9 @@ def _match_venue_for_number(
 
 def fetch(
     *,
-    cfg: DblpConfig,
+    cfg: DblpApiFallbackConfig,
+    year_from: Optional[int],
+    year_to: Optional[int],
     cache: RequestCache,
     upsert: Callable[[PaperRecord], tuple[int, str]],
     load_checkpoint: Callable[[str], dict],
@@ -327,7 +338,7 @@ def fetch(
     We still write per-volume checkpoints into ``source_state`` for
     observability.
     """
-    year_min, year_max = _effective_year_range(cfg)
+    year_min, year_max = _effective_year_range(cfg, year_from=year_from, year_to=year_to)
     current_year = datetime.now(timezone.utc).year
 
     def _ttl_for(year: int) -> str:
