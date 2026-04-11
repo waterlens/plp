@@ -10,10 +10,14 @@ import logging
 import signal
 import sqlite3
 import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+
+import httpx
 
 from plp import acm as acm_module
 from plp import db
@@ -265,6 +269,35 @@ def run_fetch(
 # classification
 
 
+def _stop_set(stop_flag: Optional[StopFlag]) -> bool:
+    """Safe check that treats ``None`` as "never set"."""
+    if stop_flag is None:
+        return False
+    is_set = getattr(stop_flag, "is_set", None)
+    return bool(is_set and is_set())
+
+
+def _derive_db_path(conn: sqlite3.Connection) -> Optional[str]:
+    """Return the file path backing ``conn``, or ``None`` for ``:memory:``.
+
+    Parallel workers need to open their own connections against the
+    same file as the main thread. Reading ``cfg.db_path`` would miss
+    cases where callers (especially tests) construct a connection
+    against a different path; ``PRAGMA database_list`` is authoritative.
+    """
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    try:
+        file_path = row["file"]
+    except (IndexError, KeyError):
+        file_path = row[2] if len(row) > 2 else None
+    return file_path or None
+
+
 def run_classify(
     conn: sqlite3.Connection,
     cfg: Config,
@@ -272,7 +305,36 @@ def run_classify(
     force: bool = False,
     stop_flag: Optional[StopFlag] = None,
 ) -> dict[str, Any]:
-    """Classify every paper whose stored hash doesn't match the current one."""
+    """Classify every paper whose stored hash doesn't match the current one.
+
+    Concurrency model
+    -----------------
+    A single ``Classifier`` instance (sharing one ``httpx.Client``) is
+    used by ``cfg.classifier.max_workers`` threads. Each worker:
+
+    1. Opens its own SQLite connection (WAL mode → safe concurrent use).
+    2. Atomically **claims** the paper via
+       ``db.try_acquire_classify_claim`` — no two workers ever touch the
+       same paper at the same time.
+    3. Re-reads the row after claiming and re-checks the input hash, so
+       a paper another worker already finished is a fast no-op
+       (``status="fresh"``).
+    4. Acquires a shared semaphore (``max_inflight_requests``) before
+       the HTTP call, limiting in-flight classifier requests globally.
+    5. Writes the success or failure result to its own connection, then
+       releases the claim.
+
+    Correctness invariants preserved from the sequential version:
+
+    - Writes remain per-paper transactions (no long write locks).
+    - The stored classification hash stays the single source of truth
+      for "is this paper current?"; workers that race on a paper
+      whose hash already matches return without calling the API.
+    - Interrupts: committed work is durable; in-flight HTTP calls are
+      allowed to finish (we can't cancel them), then the pool shuts
+      down cleanly. Leases expire on their own, so crashed workers
+      never leave a paper permanently claimed.
+    """
     if not cfg.classifier.enabled:
         return {"classified": 0, "failed": 0, "skipped": 0, "note": "disabled"}
 
@@ -281,7 +343,7 @@ def run_classify(
     prompt_version = cfg.classifier.prompt_version
     model = cfg.classifier.model
 
-    def _current_hash(row: sqlite3.Row) -> str:
+    def _current_hash(row) -> str:
         return compute_input_hash(
             inputs=paper_inputs_from_row(row),
             prompt_version=prompt_version,
@@ -304,8 +366,12 @@ def run_classify(
             force=force,
         )
     )
-    if not pending_rows:
-        return {"classified": 0, "failed": 0, "skipped": 0, "pending": 0}
+    pending_count = len(pending_rows)
+    if not pending_count:
+        return {
+            "classified": 0, "failed": 0, "skipped": 0, "pending": 0,
+            "busy": 0, "fresh": 0, "stopped": 0, "workers": 0,
+        }
 
     if not api_key:
         log.error(
@@ -315,63 +381,172 @@ def run_classify(
         return {
             "classified": 0,
             "failed": 0,
-            "skipped": len(pending_rows),
+            "skipped": pending_count,
             "error": "missing API key",
         }
 
-    classified = 0
-    failed = 0
-    with Classifier(cfg.classifier, taxonomy=cfg.taxonomy, api_key=api_key) as clf:
-        for row in pending_rows:
-            if stop_flag is not None and stop_flag.is_set():
-                log.warning("classification interrupted after %d paper(s)", classified)
-                break
-            inputs = paper_inputs_from_row(row)
-            input_hash = compute_input_hash(
-                inputs=inputs,
-                prompt_version=prompt_version,
-                model=model,
-                taxonomy_hash_value=tax_hash,
-            )
+    pending_ids: list[int] = [int(r["id"]) for r in pending_rows]
+    db_path = _derive_db_path(conn) or cfg.db_path
+    lease_s = max(30, cfg.classifier.lease_timeout_seconds)
+    max_workers = max(1, cfg.classifier.max_workers)
+    max_inflight = max(1, cfg.classifier.max_inflight_requests)
+    rate_sem = threading.Semaphore(max_inflight)
+
+    counters: dict[str, int] = {
+        "classified": 0,
+        "failed": 0,
+        "busy": 0,
+        "fresh": 0,
+        "stopped": 0,
+        "gone": 0,
+    }
+    counters_lock = threading.Lock()
+
+    def _bump(key: str) -> None:
+        with counters_lock:
+            counters[key] = counters.get(key, 0) + 1
+
+    def _worker(paper_id: int) -> str:
+        if _stop_set(stop_flag):
+            return "stopped"
+        wconn = db.open_worker_connection(db_path)
+        token = uuid.uuid4().hex
+        try:
+            if not db.try_acquire_classify_claim(
+                wconn, paper_id=paper_id, token=token, lease_seconds=lease_s
+            ):
+                return "busy"
             try:
-                result, err = clf.classify(inputs)
-            except Exception as e:  # noqa: BLE001
-                log.warning("classifier error for paper id=%s: %s", row["id"], e)
-                db.record_classification_failure(
-                    conn, paper_id=row["id"], error=str(e)
+                row = wconn.execute(
+                    "SELECT * FROM papers WHERE id = ?", (paper_id,)
+                ).fetchone()
+                if row is None:
+                    return "gone"
+                current = _current_hash(row)
+                if (
+                    not force
+                    and row["classification_input_hash"] == current
+                    and row["topic"]
+                ):
+                    return "fresh"
+                inputs = paper_inputs_from_row(row)
+
+                if _stop_set(stop_flag):
+                    return "stopped"
+                with rate_sem:
+                    if _stop_set(stop_flag):
+                        return "stopped"
+                    try:
+                        result, err = classifier.classify(inputs)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning(
+                            "classifier error for paper id=%s: %s", paper_id, e
+                        )
+                        db.record_classification_failure(
+                            wconn, paper_id=paper_id, error=str(e)
+                        )
+                        return "failed"
+
+                if result is None:
+                    log.warning(
+                        "invalid classifier output for paper id=%s: %s",
+                        paper_id,
+                        err,
+                    )
+                    db.record_classification_failure(
+                        wconn, paper_id=paper_id, error=err or "invalid output"
+                    )
+                    return "failed"
+
+                db.update_classification(
+                    wconn,
+                    paper_id=paper_id,
+                    classification=result,
+                    input_hash=current,
+                    prompt_version=prompt_version,
+                    model=model,
+                    taxonomy_hash=tax_hash,
                 )
-                failed += 1
-                continue
-            if result is None:
-                log.warning(
-                    "invalid classifier output for paper id=%s: %s", row["id"], err
+                return "classified"
+            finally:
+                db.release_classify_claim(
+                    wconn, paper_id=paper_id, token=token
                 )
-                db.record_classification_failure(
-                    conn, paper_id=row["id"], error=err or "invalid output"
-                )
-                failed += 1
-                continue
-            db.update_classification(
-                conn,
-                paper_id=row["id"],
-                classification=result,
-                input_hash=input_hash,
-                prompt_version=prompt_version,
-                model=model,
-                taxonomy_hash=tax_hash,
-            )
-            classified += 1
+        finally:
+            try:
+                wconn.close()
+            except Exception:
+                pass
+
+    classifier = Classifier(
+        cfg.classifier, taxonomy=cfg.taxonomy, api_key=api_key
+    )
+    try:
+        with ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="plp-classify"
+        ) as ex:
+            futures = {ex.submit(_worker, pid): pid for pid in pending_ids}
+            try:
+                for fut in as_completed(futures):
+                    try:
+                        status = fut.result()
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("classify worker crashed: %s", e)
+                        _bump("failed")
+                        continue
+                    _bump(status)
+            except KeyboardInterrupt:
+                if stop_flag is not None:
+                    stop_flag.set()
+                # Let as_completed drain the in-flight ones.
+                for fut in as_completed(futures):
+                    try:
+                        _bump(fut.result())
+                    except Exception:
+                        _bump("failed")
+    finally:
+        classifier.close()
 
     return {
-        "classified": classified,
-        "failed": failed,
-        "skipped": 0,
-        "pending": len(pending_rows),
+        **counters,
+        "pending": pending_count,
+        "workers": max_workers,
+        "max_inflight": max_inflight,
+        # Maintain the previous key so existing callers/tests keep
+        # working without surprises.
+        "skipped": counters.get("fresh", 0) + counters.get("busy", 0),
     }
 
 
 # ---------------------------------------------------------------------------
 # crossref enrichment
+
+
+def _write_crossref_status(
+    wconn: sqlite3.Connection,
+    *,
+    paper_id: int,
+    doi: Optional[str],
+    status: str,
+    input_hash: str,
+    note: Optional[str] = None,
+) -> None:
+    """Helper: write a terminal (no-work) Crossref row for a paper."""
+    db.upsert_crossref_enrichment(
+        wconn,
+        paper_id=paper_id,
+        doi=doi,
+        work_url=None,
+        member=None,
+        publisher=None,
+        container_title=None,
+        type_=None,
+        published_date=None,
+        crossref_indexed_at=None,
+        input_hash=input_hash,
+        status=status,
+        note=note,
+    )
 
 
 def run_enrich(
@@ -382,223 +557,320 @@ def run_enrich(
     refresh_cache: bool = False,
     stop_flag: Optional[StopFlag] = None,
 ) -> dict[str, Any]:
-    """Run Crossref enrichment for every paper that needs it.
+    """Parallel Crossref enrichment.
 
-    Papers with a stable DOI are looked up through ``/works/{doi}``.
-    Papers without a DOI are (optionally) tried through
-    ``/works?query.bibliographic=...``. In both cases we persist a
-    status row so the next run can skip or retry as appropriate.
+    A shared ``httpx.Client`` is used by a pool of
+    ``cfg.crossref.max_workers`` threads; an additional semaphore
+    bounds concurrent in-flight requests via
+    ``cfg.crossref.max_inflight_requests`` so raising worker count
+    doesn't accidentally overwhelm Crossref's polite pool.
+
+    Per-paper safety mirrors the classifier path: each worker opens
+    its own SQLite connection, atomically claims the paper, re-checks
+    the input hash, runs the HTTP call, and writes the result. On
+    interrupt or crash, in-flight calls finish, committed rows stay
+    durable, and claim leases expire on their own so nothing is ever
+    permanently stuck.
     """
     if not cfg.crossref.enabled:
         return {"status": "disabled", "enriched": 0, "skipped": 0}
 
-    cache = RequestCache(conn, cfg.cache)
     rows = conn.execute("SELECT * FROM papers ORDER BY id").fetchall()
-    existing_map = db.load_crossref_by_paper_ids(conn, [r["id"] for r in rows])
+    existing_map = db.load_crossref_by_paper_ids(
+        conn, [r["id"] for r in rows]
+    )
 
-    enriched = 0
-    skipped = 0
-    not_found = 0
-    ambiguous = 0
-    failed = 0
-    abstracts_applied = 0
+    counters: dict[str, int] = {
+        "enriched": 0,
+        "skipped": 0,
+        "not_found": 0,
+        "ambiguous": 0,
+        "failed": 0,
+        "abstracts_applied": 0,
+        "busy": 0,
+        "fresh": 0,
+        "gone": 0,
+        "stopped": 0,
+    }
+    counters_lock = threading.Lock()
 
-    def _should_stop() -> bool:
-        if stop_flag is None:
-            return False
-        is_set = getattr(stop_flag, "is_set", None)
-        return bool(is_set and is_set())
+    def _bump(key: str, n: int = 1) -> None:
+        with counters_lock:
+            counters[key] = counters.get(key, 0) + n
 
-    with CrossrefClient(cfg.crossref, cache) as client:
-        for row in rows:
-            if _should_stop():
-                log.warning("crossref enrichment interrupted")
-                break
-            doi = row["doi"]
-            title = row["title"] or ""
-            year = row["year"]
-            input_hash = enrichment_input_hash(
-                doi=doi,
-                title=title,
-                year=year,
-                fallback_enabled=cfg.crossref.search_by_title_fallback,
+    # Main thread: plan the work list and handle "terminal" papers
+    # (already-fresh, no-doi without fallback) without spawning workers.
+    tasks: list[int] = []
+    for row in rows:
+        paper_id = int(row["id"])
+        doi = row["doi"]
+        title = row["title"] or ""
+        year = row["year"]
+        input_hash = enrichment_input_hash(
+            doi=doi,
+            title=title,
+            year=year,
+            fallback_enabled=cfg.crossref.search_by_title_fallback,
+        )
+        existing = existing_map.get(paper_id)
+        if (
+            not force
+            and existing is not None
+            and existing["input_hash"] == input_hash
+        ):
+            counters["skipped"] += 1
+            continue
+
+        has_doi_path = bool(doi) and cfg.crossref.enrich_from_doi
+        has_search_path = cfg.crossref.search_by_title_fallback and bool(title)
+        if not has_doi_path and not has_search_path:
+            _write_crossref_status(
+                conn,
+                paper_id=paper_id,
+                doi=None,
+                status="no-doi",
+                input_hash=input_hash,
             )
-            existing = existing_map.get(row["id"])
-            if not force and existing is not None and existing["input_hash"] == input_hash:
-                skipped += 1
-                continue
+            counters["skipped"] += 1
+            continue
+        tasks.append(paper_id)
 
-            # DOI path -------------------------------------------------------
-            if doi and cfg.crossref.enrich_from_doi:
-                try:
-                    work = client.lookup_doi(doi, bypass_cache=refresh_cache)
-                except Exception as e:  # noqa: BLE001
-                    log.warning("crossref DOI lookup failed for %s: %s", doi, e)
-                    failed += 1
+    if not tasks:
+        return {
+            "status": "ok",
+            **counters,
+            "workers": 0,
+            "max_inflight": 0,
+        }
+
+    max_workers = max(1, cfg.crossref.max_workers)
+    max_inflight = max(1, cfg.crossref.max_inflight_requests)
+    rate_sem = threading.Semaphore(max_inflight)
+    lease_s = max(30, cfg.crossref.lease_timeout_seconds)
+    db_path = _derive_db_path(conn) or cfg.db_path
+
+    # Shared HTTP client for all workers. ``httpx.Client`` is
+    # thread-safe; each worker wraps it in its own ``CrossrefClient``
+    # so cache reads/writes bind to the worker's own SQLite connection.
+    user_agent = "plp/0.1"
+    if cfg.crossref.mailto:
+        user_agent = f"plp/0.1 (mailto:{cfg.crossref.mailto})"
+    shared_http = httpx.Client(
+        timeout=cfg.crossref.request_timeout_seconds,
+        headers={"User-Agent": user_agent, "Accept": "application/json"},
+        follow_redirects=True,
+    )
+
+    def _worker(paper_id: int) -> str:
+        if _stop_set(stop_flag):
+            return "stopped"
+        wconn = db.open_worker_connection(db_path)
+        token = uuid.uuid4().hex
+        try:
+            if not db.try_acquire_enrich_claim(
+                wconn, paper_id=paper_id, token=token, lease_seconds=lease_s
+            ):
+                return "busy"
+            try:
+                row = wconn.execute(
+                    "SELECT * FROM papers WHERE id = ?", (paper_id,)
+                ).fetchone()
+                if row is None:
+                    return "gone"
+                doi = row["doi"]
+                title = row["title"] or ""
+                year = row["year"]
+                current_hash = enrichment_input_hash(
+                    doi=doi,
+                    title=title,
+                    year=year,
+                    fallback_enabled=cfg.crossref.search_by_title_fallback,
+                )
+                existing_row = db.get_crossref_row(wconn, paper_id)
+                if (
+                    not force
+                    and existing_row is not None
+                    and existing_row["input_hash"] == current_hash
+                ):
+                    return "fresh"
+
+                wcache = RequestCache(wconn, cfg.cache)
+                client = CrossrefClient(
+                    cfg.crossref, wcache, http_client=shared_http
+                )
+
+                # DOI path ----------------------------------------------
+                if doi and cfg.crossref.enrich_from_doi:
+                    if _stop_set(stop_flag):
+                        return "stopped"
+                    with rate_sem:
+                        if _stop_set(stop_flag):
+                            return "stopped"
+                        try:
+                            work = client.lookup_doi(
+                                doi, bypass_cache=refresh_cache
+                            )
+                        except Exception as e:  # noqa: BLE001
+                            log.warning(
+                                "crossref DOI lookup failed for %s: %s",
+                                doi,
+                                e,
+                            )
+                            _write_crossref_status(
+                                wconn,
+                                paper_id=paper_id,
+                                doi=doi,
+                                status="failed",
+                                input_hash=current_hash,
+                                note=str(e)[:300],
+                            )
+                            return "failed"
+                    if work is None:
+                        _write_crossref_status(
+                            wconn,
+                            paper_id=paper_id,
+                            doi=doi,
+                            status="not-found",
+                            input_hash=current_hash,
+                        )
+                        return "not_found"
                     db.upsert_crossref_enrichment(
-                        conn,
-                        paper_id=row["id"],
-                        doi=doi,
-                        work_url=None,
-                        member=None,
-                        publisher=None,
-                        container_title=None,
-                        type_=None,
-                        published_date=None,
-                        crossref_indexed_at=None,
-                        input_hash=input_hash,
-                        status="failed",
-                        note=str(e)[:300],
+                        wconn,
+                        paper_id=paper_id,
+                        doi=work.doi or doi,
+                        work_url=work.work_url,
+                        member=work.member,
+                        publisher=work.publisher,
+                        container_title=work.container_title,
+                        type_=work.type,
+                        published_date=work.published_date,
+                        crossref_indexed_at=work.crossref_indexed_at,
+                        input_hash=current_hash,
+                        status="enriched",
                     )
-                    continue
-                if work is None:
-                    not_found += 1
-                    db.upsert_crossref_enrichment(
-                        conn,
-                        paper_id=row["id"],
-                        doi=doi,
-                        work_url=None,
-                        member=None,
-                        publisher=None,
-                        container_title=None,
-                        type_=None,
-                        published_date=None,
-                        crossref_indexed_at=None,
-                        input_hash=input_hash,
-                        status="not-found",
+                    if work.abstract and db.update_paper_abstract(
+                        wconn,
+                        paper_id=paper_id,
+                        abstract=work.abstract,
+                        source="crossref",
+                    ):
+                        _bump("abstracts_applied")
+                    return "enriched"
+
+                # Title fallback ----------------------------------------
+                if not cfg.crossref.search_by_title_fallback or not title:
+                    _write_crossref_status(
+                        wconn,
+                        paper_id=paper_id,
+                        doi=None,
+                        status="no-doi",
+                        input_hash=current_hash,
                     )
-                    continue
-                enriched += 1
+                    return "skipped"
+
+                if _stop_set(stop_flag):
+                    return "stopped"
+                with rate_sem:
+                    if _stop_set(stop_flag):
+                        return "stopped"
+                    try:
+                        candidates = client.search_by_title(
+                            title,
+                            year=year,
+                            bypass_cache=refresh_cache,
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        log.warning(
+                            "crossref title search failed for paper %s: %s",
+                            paper_id,
+                            e,
+                        )
+                        _write_crossref_status(
+                            wconn,
+                            paper_id=paper_id,
+                            doi=None,
+                            status="failed",
+                            input_hash=current_hash,
+                            note=str(e)[:300],
+                        )
+                        return "failed"
+                match, reason = pick_unambiguous_match(
+                    candidates, query_title=title, query_year=year
+                )
+                if match is None:
+                    status_str = (
+                        "ambiguous" if reason == "ambiguous" else "not-found"
+                    )
+                    _write_crossref_status(
+                        wconn,
+                        paper_id=paper_id,
+                        doi=None,
+                        status=status_str,
+                        input_hash=current_hash,
+                    )
+                    return "ambiguous" if reason == "ambiguous" else "not_found"
                 db.upsert_crossref_enrichment(
-                    conn,
-                    paper_id=row["id"],
-                    doi=work.doi or doi,
-                    work_url=work.work_url,
-                    member=work.member,
-                    publisher=work.publisher,
-                    container_title=work.container_title,
-                    type_=work.type,
-                    published_date=work.published_date,
-                    crossref_indexed_at=work.crossref_indexed_at,
-                    input_hash=input_hash,
+                    wconn,
+                    paper_id=paper_id,
+                    doi=match.doi,
+                    work_url=match.work_url,
+                    member=match.member,
+                    publisher=match.publisher,
+                    container_title=match.container_title,
+                    type_=match.type,
+                    published_date=match.published_date,
+                    crossref_indexed_at=match.crossref_indexed_at,
+                    input_hash=current_hash,
                     status="enriched",
                 )
-                # Apply the abstract onto the paper row, honoring the
-                # priority rules (never overwrites an arXiv abstract).
-                # We deliberately do NOT log the abstract body — reuse
-                # terms vary by publisher and we want to keep debug
-                # logs safe.
-                if work.abstract and db.update_paper_abstract(
-                    conn,
-                    paper_id=row["id"],
-                    abstract=work.abstract,
+                if match.abstract and db.update_paper_abstract(
+                    wconn,
+                    paper_id=paper_id,
+                    abstract=match.abstract,
                     source="crossref",
                 ):
-                    abstracts_applied += 1
-                continue
-
-            # Title fallback -------------------------------------------------
-            if not cfg.crossref.search_by_title_fallback or not title:
-                db.upsert_crossref_enrichment(
-                    conn,
-                    paper_id=row["id"],
-                    doi=None,
-                    work_url=None,
-                    member=None,
-                    publisher=None,
-                    container_title=None,
-                    type_=None,
-                    published_date=None,
-                    crossref_indexed_at=None,
-                    input_hash=input_hash,
-                    status="no-doi",
+                    _bump("abstracts_applied")
+                return "enriched"
+            finally:
+                db.release_enrich_claim(
+                    wconn, paper_id=paper_id, token=token
                 )
-                skipped += 1
-                continue
-
+        finally:
             try:
-                candidates = client.search_by_title(
-                    title, year=year, bypass_cache=refresh_cache
-                )
-            except Exception as e:  # noqa: BLE001
-                log.warning(
-                    "crossref title search failed for paper %s: %s",
-                    row["id"],
-                    e,
-                )
-                failed += 1
-                db.upsert_crossref_enrichment(
-                    conn,
-                    paper_id=row["id"],
-                    doi=None,
-                    work_url=None,
-                    member=None,
-                    publisher=None,
-                    container_title=None,
-                    type_=None,
-                    published_date=None,
-                    crossref_indexed_at=None,
-                    input_hash=input_hash,
-                    status="failed",
-                    note=str(e)[:300],
-                )
-                continue
-            match, reason = pick_unambiguous_match(
-                candidates, query_title=title, query_year=year
-            )
-            if match is None:
-                if reason == "ambiguous":
-                    ambiguous += 1
-                    status = "ambiguous"
-                else:
-                    not_found += 1
-                    status = "not-found"
-                db.upsert_crossref_enrichment(
-                    conn,
-                    paper_id=row["id"],
-                    doi=None,
-                    work_url=None,
-                    member=None,
-                    publisher=None,
-                    container_title=None,
-                    type_=None,
-                    published_date=None,
-                    crossref_indexed_at=None,
-                    input_hash=input_hash,
-                    status=status,
-                )
-                continue
-            enriched += 1
-            db.upsert_crossref_enrichment(
-                conn,
-                paper_id=row["id"],
-                doi=match.doi,
-                work_url=match.work_url,
-                member=match.member,
-                publisher=match.publisher,
-                container_title=match.container_title,
-                type_=match.type,
-                published_date=match.published_date,
-                crossref_indexed_at=match.crossref_indexed_at,
-                input_hash=input_hash,
-                status="enriched",
-            )
-            if match.abstract and db.update_paper_abstract(
-                conn,
-                paper_id=row["id"],
-                abstract=match.abstract,
-                source="crossref",
-            ):
-                abstracts_applied += 1
+                wconn.close()
+            except Exception:
+                pass
+
+    try:
+        with ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="plp-enrich"
+        ) as ex:
+            futures = {ex.submit(_worker, pid): pid for pid in tasks}
+            try:
+                for fut in as_completed(futures):
+                    try:
+                        status = fut.result()
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("enrich worker crashed: %s", e)
+                        _bump("failed")
+                        continue
+                    _bump(status)
+            except KeyboardInterrupt:
+                if stop_flag is not None:
+                    stop_flag.set()
+                for fut in as_completed(futures):
+                    try:
+                        _bump(fut.result())
+                    except Exception:
+                        _bump("failed")
+    finally:
+        shared_http.close()
 
     return {
         "status": "ok",
-        "enriched": enriched,
-        "skipped": skipped,
-        "not_found": not_found,
-        "ambiguous": ambiguous,
-        "failed": failed,
-        "abstracts_applied": abstracts_applied,
+        **counters,
+        "workers": max_workers,
+        "max_inflight": max_inflight,
     }
 
 

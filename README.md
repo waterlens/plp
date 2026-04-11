@@ -518,6 +518,123 @@ Output file naming:
 - With `--output <stem>`, the writer uses `<stem>.md` and
   `<stem>.json` regardless of view.
 
+## Parallelism
+
+Two stages run in parallel by default: **Crossref enrichment** and
+**GPT classification**. Everything else (fetch, ACM indexing, export)
+stays sequential — fetch is dominated by politeness delays and has a
+per-source write-ordering dependency, and ACM/export are already fast
+enough that thread-pool overhead would dwarf the wins.
+
+### Concurrency model
+
+- **`ThreadPoolExecutor`** with a configurable worker count.
+- **One shared HTTP client per stage** (`httpx.Client` is thread-safe).
+  Crossref workers wrap the shared client in per-worker
+  `CrossrefClient` instances so cache reads/writes bind to each
+  worker's own SQLite connection.
+- **Per-worker SQLite connections** opened on demand via
+  `db.open_worker_connection`. SQLite runs in WAL mode, so multiple
+  readers + one writer coexist safely across threads.
+- **Shared in-flight semaphore** bounds the number of concurrent
+  outbound HTTP requests regardless of how many workers you start —
+  `crossref.max_inflight_requests` and
+  `classifier.max_inflight_requests`. This is the knob that keeps
+  providers happy when you bump worker counts.
+
+### Per-paper claims (lease-based)
+
+To prevent two workers from processing the same paper simultaneously,
+each paper carries a short-lived lease per lock:
+
+```
+papers.classify_claim_token       TEXT
+papers.classify_claim_expires_at  TEXT
+papers.enrich_claim_token         TEXT
+papers.enrich_claim_expires_at    TEXT
+```
+
+Acquisition is a single atomic `UPDATE ... WHERE (token IS NULL OR
+expires_at <= now)`. SQLite's row-level lock + WAL guarantee that
+exactly one worker wins; losers see `rowcount == 0` and return
+`busy`. Releasing is a second `UPDATE ... WHERE token = ?` after the
+worker's commit, idempotent if the lease had already expired.
+
+**Crash recovery is automatic.** If a worker crashes mid-classification
+its claim stays set until the lease timeout fires (default
+`lease_timeout_seconds: 300`, i.e. 5 minutes). Any later run will
+reclaim the expired lease and retry the paper.
+
+### Politeness
+
+- **Crossref** uses the `mailto` polite-pool User-Agent when
+  configured. Per the [Crossref rate-limit guidance](https://www.crossref.org/blog/announcing-changes-to-rest-api-rate-limits/),
+  polite-pool users can run meaningful concurrency without a
+  per-request delay — `plp`'s defaults of `max_workers: 8,
+  max_inflight_requests: 8, request_delay_seconds: 0` sit
+  comfortably inside that envelope.
+  **Anonymous** users (no `mailto`) should lower
+  `max_inflight_requests` to 2 and set `request_delay_seconds: 1.0`
+  to avoid throttling.
+- **Classifier** defaults to `max_workers: 4, max_inflight_requests: 4`
+  against any OpenAI-compatible endpoint. OpenAI Tier 3+ and most
+  self-hosted endpoints handle 10+ in-flight easily; small tiers
+  should stay at 2–4.
+- **429 / rate-limit handling** is per-request: each worker's own
+  retry loop in `Classifier._post_chat` / `CrossrefClient._get`
+  backs off on 5xx/429. Coordinated global back-off isn't implemented
+  — the semaphore keeps concurrency low enough that per-request
+  retries are sufficient.
+
+### Configuration
+
+```yaml
+crossref:
+  mailto: you@example.org     # required to safely use the defaults below
+  request_delay_seconds: 0.0  # polite pool; anon users: 1.0
+  max_workers: 8              # polite pool; anon users: 2
+  max_inflight_requests: 8    # polite pool; anon users: 2
+  lease_timeout_seconds: 300
+
+classifier:
+  max_workers: 4
+  max_inflight_requests: 4
+  lease_timeout_seconds: 300
+```
+
+Set `max_workers: 1` and `max_inflight_requests: 1` to force the
+old strictly-sequential behavior.
+
+### What stays sequential and why
+
+- **Fetch** — arXiv and DBLP both want ~3s between requests per
+  their polite-usage policies; most of wall time is in those sleeps,
+  not parsing, so parallelizing gives a few percent at best. More
+  importantly, concurrent fetches from multiple sources could race
+  on the find-then-insert window in `db.upsert_paper` and create
+  duplicate rows. Kept serial on purpose.
+- **ACM indexing** — local CPU work over a few thousand rows,
+  already finishes in seconds.
+- **Export** — deterministic Markdown/JSON rendering, also fast.
+- **Stage ordering** — enrich must finish before classify. Running
+  them concurrently would race on `update_paper_abstract`'s
+  `classification_input_hash` clearing: classify could read a stale
+  abstract, compute a hash, post to GPT, and later write a row with
+  a hash that doesn't match the paper's current state. Stages stay
+  strictly sequential; parallelism lives *inside* each stage.
+
+### Interrupt handling (parallel variant)
+
+Same invariant as the sequential version: first Ctrl-C sets
+`StopFlag`; workers observe it between requests (before claiming,
+before the rate semaphore, inside the semaphore before the HTTP
+call). Workers finish whatever HTTP call they're currently mid-way
+through — Python's stdlib httpx has no reliable request-cancellation
+— then return cleanly. The pool drains via `as_completed`, committed
+per-paper results stay durable, unclaimed papers get their leases
+released on the fast path, claimed-but-unfinished papers release
+their lease via expiry. Second Ctrl-C raises `KeyboardInterrupt`.
+
 ## Interruption and resume
 
 `plp` installs a friendly SIGINT handler:

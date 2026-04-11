@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
@@ -26,7 +26,7 @@ from plp.normalize import (
 )
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 # Abstract provenance priority: the higher, the harder to replace.
@@ -112,7 +112,15 @@ CREATE TABLE IF NOT EXISTS papers (
     classification_taxonomy_hash TEXT,
     classified_at                TEXT,
     classification_attempted_at  TEXT,
-    classification_error         TEXT
+    classification_error         TEXT,
+
+    -- per-paper lease-based claims used by parallel workers to avoid
+    -- double work. Each acquired claim stamps a token and an expiry;
+    -- expired tokens are reclaimable by any worker.
+    classify_claim_token         TEXT,
+    classify_claim_expires_at    TEXT,
+    enrich_claim_token           TEXT,
+    enrich_claim_expires_at      TEXT
 );
 
 -- partial unique indexes (NULL values don't collide)
@@ -203,17 +211,44 @@ def utcnow_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def connect(db_path: str | Path) -> sqlite3.Connection:
-    """Open a SQLite connection with sensible pragmas for safe writes."""
+def _open_sqlite(db_path: str | Path) -> sqlite3.Connection:
+    """Low-level connection open with the standard pragmas.
+
+    Used by ``connect`` and by ``open_worker_connection``.
+    ``check_same_thread=False`` lets a single connection be used
+    across threads if callers want to; parallel workers still get
+    their own connection for isolation.
+    """
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
+    conn = sqlite3.connect(
+        str(path),
+        timeout=30.0,
+        isolation_level=None,
+        check_same_thread=False,
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def connect(db_path: str | Path) -> sqlite3.Connection:
+    """Open a SQLite connection and run schema init + migrations."""
+    conn = _open_sqlite(db_path)
     init_schema(conn)
     return conn
+
+
+def open_worker_connection(db_path: str | Path) -> sqlite3.Connection:
+    """Open a SQLite connection for a parallel worker.
+
+    Workers skip ``init_schema`` because the main thread already
+    created/migrated the schema before spawning them. Each worker
+    should ``close()`` its connection when done.
+    """
+    return _open_sqlite(db_path)
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
@@ -240,6 +275,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
     }
     if "abstract_source" not in existing_cols:
         conn.execute("ALTER TABLE papers ADD COLUMN abstract_source TEXT")
+    for col in (
+        "classify_claim_token",
+        "classify_claim_expires_at",
+        "enrich_claim_token",
+        "enrich_claim_expires_at",
+    ):
+        if col not in existing_cols:
+            conn.execute(f"ALTER TABLE papers ADD COLUMN {col} TEXT")
 
 
 @contextmanager
@@ -630,6 +673,144 @@ def record_classification_failure(
             """,
             (now, error[:500], paper_id),
         )
+
+
+# ---------------------------------------------------------------------------
+# per-paper claims used by parallel workers
+#
+# The goal is to prevent two workers from classifying or enriching the same
+# paper at the same time, while surviving worker crashes gracefully. Each
+# claim is a short-lived lease identified by a token + expiry timestamp.
+#
+# Acquisition is a single ``UPDATE ... WHERE`` statement: under SQLite's
+# WAL + autocommit mode it's atomic, and ``rowcount`` tells us whether we
+# won the claim. Expired claims are transparently reclaimable because the
+# WHERE clause accepts either "no claim" or "claim expired".
+
+
+def _lease_expiry_iso(lease_seconds: int) -> str:
+    return (
+        datetime.now(timezone.utc)
+        + timedelta(seconds=max(1, lease_seconds))
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _try_acquire_claim(
+    conn: sqlite3.Connection,
+    *,
+    paper_id: int,
+    token: str,
+    lease_seconds: int,
+    token_col: str,
+    expires_col: str,
+) -> bool:
+    """Atomically claim a paper for a given lock column.
+
+    Returns ``True`` if this caller owns the claim after the call.
+    """
+    now_iso = utcnow_iso()
+    expires_iso = _lease_expiry_iso(lease_seconds)
+    cur = conn.execute(
+        f"""
+        UPDATE papers
+           SET {token_col} = ?,
+               {expires_col} = ?
+         WHERE id = ?
+           AND (
+               {token_col} IS NULL
+               OR {expires_col} IS NULL
+               OR {expires_col} <= ?
+           )
+        """,
+        (token, expires_iso, paper_id, now_iso),
+    )
+    return bool(cur.rowcount)
+
+
+def _release_claim(
+    conn: sqlite3.Connection,
+    *,
+    paper_id: int,
+    token: str,
+    token_col: str,
+    expires_col: str,
+) -> None:
+    """Release a claim we own.
+
+    No-op if the claim was stolen (lease expired + another worker
+    reclaimed it). The ``AND token = ?`` guard makes the release
+    idempotent and safe.
+    """
+    try:
+        conn.execute(
+            f"""
+            UPDATE papers
+               SET {token_col} = NULL,
+                   {expires_col} = NULL
+             WHERE id = ? AND {token_col} = ?
+            """,
+            (paper_id, token),
+        )
+    except sqlite3.Error:
+        pass
+
+
+def try_acquire_classify_claim(
+    conn: sqlite3.Connection,
+    *,
+    paper_id: int,
+    token: str,
+    lease_seconds: int,
+) -> bool:
+    return _try_acquire_claim(
+        conn,
+        paper_id=paper_id,
+        token=token,
+        lease_seconds=lease_seconds,
+        token_col="classify_claim_token",
+        expires_col="classify_claim_expires_at",
+    )
+
+
+def release_classify_claim(
+    conn: sqlite3.Connection, *, paper_id: int, token: str
+) -> None:
+    _release_claim(
+        conn,
+        paper_id=paper_id,
+        token=token,
+        token_col="classify_claim_token",
+        expires_col="classify_claim_expires_at",
+    )
+
+
+def try_acquire_enrich_claim(
+    conn: sqlite3.Connection,
+    *,
+    paper_id: int,
+    token: str,
+    lease_seconds: int,
+) -> bool:
+    return _try_acquire_claim(
+        conn,
+        paper_id=paper_id,
+        token=token,
+        lease_seconds=lease_seconds,
+        token_col="enrich_claim_token",
+        expires_col="enrich_claim_expires_at",
+    )
+
+
+def release_enrich_claim(
+    conn: sqlite3.Connection, *, paper_id: int, token: str
+) -> None:
+    _release_claim(
+        conn,
+        paper_id=paper_id,
+        token=token,
+        token_col="enrich_claim_token",
+        expires_col="enrich_claim_expires_at",
+    )
 
 
 def load_all_papers(conn: sqlite3.Connection) -> list[sqlite3.Row]:

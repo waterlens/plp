@@ -249,20 +249,26 @@ def render_enrich(result: dict[str, Any]) -> None:
         muted("crossref enrichment disabled in config")
         return
     success("crossref enrich complete")
-    kv_block(
-        [
-            ("enriched", _fmt_int(result.get("enriched", 0)),
-                C_OK if result.get("enriched") else C_MUTED),
-            ("abstracts applied", _fmt_int(result.get("abstracts_applied", 0)),
-                C_INFO if result.get("abstracts_applied") else C_MUTED),
-            ("skipped", _fmt_int(result.get("skipped", 0)), C_MUTED),
-            ("not-found", _fmt_int(result.get("not_found", 0)), C_MUTED),
-            ("ambiguous", _fmt_int(result.get("ambiguous", 0)),
-                C_WARN if result.get("ambiguous") else C_MUTED),
-            ("failed", _fmt_int(result.get("failed", 0)),
-                C_ERR if result.get("failed") else C_MUTED),
-        ]
-    )
+    pairs: list[tuple[str, Any, Optional[str]]] = [
+        ("enriched", _fmt_int(result.get("enriched", 0)),
+            C_OK if result.get("enriched") else C_MUTED),
+        ("abstracts applied", _fmt_int(result.get("abstracts_applied", 0)),
+            C_INFO if result.get("abstracts_applied") else C_MUTED),
+        ("skipped", _fmt_int(result.get("skipped", 0)), C_MUTED),
+        ("not-found", _fmt_int(result.get("not_found", 0)), C_MUTED),
+        ("ambiguous", _fmt_int(result.get("ambiguous", 0)),
+            C_WARN if result.get("ambiguous") else C_MUTED),
+        ("failed", _fmt_int(result.get("failed", 0)),
+            C_ERR if result.get("failed") else C_MUTED),
+    ]
+    if result.get("busy"):
+        pairs.append(("busy", _fmt_int(result["busy"]), C_MUTED))
+    if result.get("fresh"):
+        pairs.append(("fresh", _fmt_int(result["fresh"]), C_MUTED))
+    if result.get("workers"):
+        pairs.append(("workers", _fmt_int(result["workers"]), C_ACCENT))
+        pairs.append(("max in-flight", _fmt_int(result.get("max_inflight", 0)), C_ACCENT))
+    kv_block(pairs)
 
 
 def render_acm(result: dict[str, Any]) -> None:
@@ -299,16 +305,24 @@ def render_classify(result: dict[str, Any]) -> None:
         success("classify complete")
     else:
         muted("nothing to classify")
-    kv_block(
-        [
-            ("classified", _fmt_int(classified),
-                C_OK if classified else C_MUTED),
-            ("failed", _fmt_int(failed),
-                C_ERR if failed else C_MUTED),
-            ("pending", _fmt_int(pending), C_MUTED),
-            ("skipped", _fmt_int(skipped), C_MUTED),
-        ]
-    )
+    pairs: list[tuple[str, Any, Optional[str]]] = [
+        ("classified", _fmt_int(classified),
+            C_OK if classified else C_MUTED),
+        ("failed", _fmt_int(failed),
+            C_ERR if failed else C_MUTED),
+        ("pending", _fmt_int(pending), C_MUTED),
+        ("skipped", _fmt_int(skipped), C_MUTED),
+    ]
+    if result.get("busy"):
+        pairs.append(("busy", _fmt_int(result["busy"]), C_MUTED))
+    if result.get("fresh"):
+        pairs.append(("fresh", _fmt_int(result["fresh"]), C_MUTED))
+    if result.get("stopped"):
+        pairs.append(("stopped", _fmt_int(result["stopped"]), C_WARN))
+    if result.get("workers"):
+        pairs.append(("workers", _fmt_int(result["workers"]), C_ACCENT))
+        pairs.append(("max in-flight", _fmt_int(result.get("max_inflight", 0)), C_ACCENT))
+    kv_block(pairs)
 
 
 def render_export(result: dict[str, Any]) -> None:

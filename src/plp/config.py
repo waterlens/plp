@@ -202,7 +202,12 @@ class CrossrefConfig:
     enabled: bool = False
     mailto: Optional[str] = None
     base_url: str = "https://api.crossref.org"
-    request_delay_seconds: float = 1.0
+    # Per-request politeness delay. Defaults to 0 because the shared
+    # in-flight semaphore is now the primary throttle and Crossref's
+    # polite pool (with mailto) explicitly does not require a fixed
+    # inter-request gap. Anonymous users should bump this back to
+    # ~1.0 and cap max_inflight_requests at 2.
+    request_delay_seconds: float = 0.0
     request_timeout_seconds: float = 30.0
     cache_ttl_days: int = 30
     search_cache_ttl_days: int = 3
@@ -210,6 +215,14 @@ class CrossrefConfig:
     search_by_title_fallback: bool = False
     max_title_search_results: int = 3
     max_retries: int = 2
+    # Bounded parallelism. Defaults target Crossref's polite pool
+    # (https://www.crossref.org/blog/announcing-changes-to-rest-api-rate-limits/).
+    # With ``mailto`` set, 8 workers / 8 in-flight is comfortably
+    # inside the polite-pool envelope; anonymous users should drop
+    # both to 2 to avoid throttling.
+    max_workers: int = 8
+    max_inflight_requests: int = 8
+    lease_timeout_seconds: int = 300
 
 
 @dataclass
@@ -237,6 +250,12 @@ class ClassifierConfig:
     prompt_version: str = "v1"
     retry_cooldown_seconds: int = 60 * 60  # skip failed papers for 1h
     batch_commit_size: int = 1  # commit after each paper by default
+    # Bounded parallelism. ``max_workers`` is the thread-pool size;
+    # ``max_inflight_requests`` bounds concurrent outbound HTTP calls
+    # to the classifier endpoint via a shared semaphore.
+    max_workers: int = 4
+    max_inflight_requests: int = 4
+    lease_timeout_seconds: int = 300
 
 
 @dataclass
@@ -402,7 +421,11 @@ dblp:
 crossref:
   enabled: false              # opt-in: enable only if you want DOI enrichment
   mailto: null                # set to your email for the Crossref "polite pool"
-  request_delay_seconds: 1.0
+  # With mailto set, Crossref's polite pool removes the need for a
+  # per-request delay; the in-flight semaphore below is the real
+  # throttle. If you do NOT set mailto, set request_delay_seconds
+  # back to ~1.0 and cap max_inflight_requests at 2.
+  request_delay_seconds: 0.0
   request_timeout_seconds: 30
   cache_ttl_days: 30          # DOI metadata is stable; long TTL
   search_cache_ttl_days: 3    # title searches expire faster
@@ -410,6 +433,12 @@ crossref:
   search_by_title_fallback: false  # conservative: only enable if you need it
   max_title_search_results: 3
   max_retries: 2
+  # Bounded parallel enrichment. Defaults target the Crossref polite
+  # pool (see https://www.crossref.org/blog/announcing-changes-to-rest-api-rate-limits/).
+  # Anonymous users should drop these to 2/2.
+  max_workers: 8
+  max_inflight_requests: 8
+  lease_timeout_seconds: 300
 
 acm:
   enabled: true
@@ -437,6 +466,12 @@ classifier:
   temperature: 0.0
   prompt_version: v1
   retry_cooldown_seconds: 3600
+  # Bounded parallel classification. A shared semaphore bounds
+  # concurrent HTTP requests to the classifier endpoint. Tune up if
+  # your provider tolerates it; leave at 1/1 for strict serialism.
+  max_workers: 4
+  max_inflight_requests: 4
+  lease_timeout_seconds: 300
 
 # The taxonomy; classifier must pick the primary label from this list.
 taxonomy:

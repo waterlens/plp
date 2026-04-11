@@ -90,7 +90,11 @@ dblp:
 crossref:
   enabled: false              # opt-in: enable only if you want DOI enrichment
   mailto: null                # set to your email for the Crossref "polite pool"
-  request_delay_seconds: 1.0
+  # With mailto set, Crossref's polite pool removes the need for a
+  # per-request delay; the in-flight semaphore below is the real
+  # throttle. If you do NOT set mailto, set request_delay_seconds
+  # back to ~1.0 and cap max_inflight_requests at 2.
+  request_delay_seconds: 0.0
   request_timeout_seconds: 30
   cache_ttl_days: 30          # DOI metadata is stable; long TTL
   search_cache_ttl_days: 3    # title searches expire faster
@@ -98,6 +102,12 @@ crossref:
   search_by_title_fallback: false  # conservative: only enable if you need it
   max_title_search_results: 3
   max_retries: 2
+  # Bounded parallel enrichment. Defaults target the Crossref polite
+  # pool (see https://www.crossref.org/blog/announcing-changes-to-rest-api-rate-limits/).
+  # Anonymous users should drop these to 2/2.
+  max_workers: 8
+  max_inflight_requests: 8
+  lease_timeout_seconds: 300
 
 acm:
   enabled: true
@@ -125,6 +135,12 @@ classifier:
   temperature: 0.0
   prompt_version: v1
   retry_cooldown_seconds: 3600
+  # Bounded parallel classification. A shared semaphore bounds
+  # concurrent HTTP requests to the classifier endpoint. Tune up if
+  # your provider tolerates it; leave at 1/1 for strict serialism.
+  max_workers: 4
+  max_inflight_requests: 4
+  lease_timeout_seconds: 300
 
 # The taxonomy; classifier must pick the primary label from this list.
 taxonomy:
