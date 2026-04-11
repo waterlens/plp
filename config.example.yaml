@@ -172,11 +172,11 @@ classifier:
   # api_key: sk-...    # prefer env var GPT_API_KEY
   api_key_env: GPT_API_KEY
   # Which endpoint shape to call:
-  #   "chat_completions" (default): POST {base_url}/chat/completions
-  #   "responses":                  POST {base_url}/responses
-  # If your provider's chat-completions translator returns empty
-  # content under load, switch to "responses".
-  api_style: chat_completions
+  #   "responses" (default): POST {base_url}/responses
+  #   "chat_completions":    POST {base_url}/chat/completions
+  # If your provider only supports the legacy chat-completions
+  # endpoint, switch to "chat_completions".
+  api_style: responses
   timeout_seconds: 60
   max_retries: 2
   structured_json_mode: true

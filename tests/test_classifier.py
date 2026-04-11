@@ -215,7 +215,7 @@ def test_classifier_repair_path(monkeypatch):
     fake = _FakeClient([bad, good])
 
     clf = Classifier(
-        ClassifierConfig(),
+        ClassifierConfig(api_style="chat_completions"),
         taxonomy=DEFAULT_TAXONOMY,
         api_key="test-key",
         http_client=fake,
@@ -239,7 +239,7 @@ def test_classifier_reports_failure_on_two_invalid():
     worse = _chat_response("still bad")
     fake = _FakeClient([bad, worse])
     clf = Classifier(
-        ClassifierConfig(),
+        ClassifierConfig(api_style="chat_completions"),
         taxonomy=DEFAULT_TAXONOMY,
         api_key="test-key",
         http_client=fake,
@@ -292,6 +292,12 @@ def _empty_responses() -> _FakeResponse:
     return _FakeResponse(
         {"id": "resp_fake", "output_text": "", "output": []}
     )
+
+
+def test_default_api_style_is_responses():
+    from plp.config import ClassifierConfig
+
+    assert ClassifierConfig().api_style == "responses"
 
 
 def test_api_style_chat_completions_posts_to_correct_url():

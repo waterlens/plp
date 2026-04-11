@@ -330,13 +330,13 @@ class ClassifierConfig:
     api_key: Optional[str] = None  # may be None; env var used instead
     api_key_env: str = "GPT_API_KEY"
     # Which endpoint shape to call:
-    #   "chat_completions" → POST {base_url}/chat/completions
-    #                        (the classic OpenAI Chat Completions API)
     #   "responses"        → POST {base_url}/responses
-    #                        (OpenAI's newer Responses API; useful for
-    #                        providers whose Chat Completions
-    #                        translator is unreliable under load)
-    api_style: str = "chat_completions"
+    #                        (OpenAI's Responses API; the default)
+    #   "chat_completions" → POST {base_url}/chat/completions
+    #                        (the classic Chat Completions API; set this
+    #                        if your provider only supports the legacy
+    #                        endpoint or returns cleaner content there)
+    api_style: str = "responses"
     timeout_seconds: float = 60.0
     max_retries: int = 2
     structured_json_mode: bool = True
@@ -598,11 +598,11 @@ classifier:
   # api_key: sk-...    # prefer env var GPT_API_KEY
   api_key_env: GPT_API_KEY
   # Which endpoint shape to call:
-  #   "chat_completions" (default): POST {base_url}/chat/completions
-  #   "responses":                  POST {base_url}/responses
-  # If your provider's chat-completions translator returns empty
-  # content under load, switch to "responses".
-  api_style: chat_completions
+  #   "responses" (default): POST {base_url}/responses
+  #   "chat_completions":    POST {base_url}/chat/completions
+  # If your provider only supports the legacy chat-completions
+  # endpoint, switch to "chat_completions".
+  api_style: responses
   timeout_seconds: 60
   max_retries: 2
   structured_json_mode: true
