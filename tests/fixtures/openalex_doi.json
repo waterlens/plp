@@ -1,0 +1,32 @@
+{
+  "id": "https://openalex.org/W4390210001",
+  "doi": "https://doi.org/10.1145/3632843",
+  "title": "Ramsey Quantifiers in Linear Arithmetics",
+  "display_name": "Ramsey Quantifiers in Linear Arithmetics",
+  "publication_year": 2024,
+  "type": "journal-article",
+  "host_venue": {
+    "id": "https://openalex.org/S4220651250",
+    "display_name": "Proc. ACM Program. Lang.",
+    "publisher": "Association for Computing Machinery"
+  },
+  "abstract_inverted_index": {
+    "We": [0],
+    "present": [1],
+    "a": [2, 17],
+    "linear": [3, 18],
+    "type": [4],
+    "system": [5],
+    "for": [6, 11],
+    "Foo": [7],
+    "that": [8],
+    "guarantees": [9],
+    "certain": [10],
+    "resource": [12, 19],
+    "safety": [13],
+    "properties": [14],
+    "via": [15],
+    "novel": [16],
+    "discipline.": [20]
+  }
+}

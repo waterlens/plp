@@ -146,7 +146,8 @@ def test_parallel_enrich_runs_and_writes_per_paper(conn, monkeypatch):
     _insert_papers_with_dois(conn, N)
     cfg = _make_cfg(workers=4, inflight=4)
 
-    out = pipeline.run_enrich(conn, cfg)
+    top = pipeline.run_enrich(conn, cfg, sources=["crossref"])
+    out = top["crossref"]
     assert out["status"] == "ok"
     assert out["enriched"] == N
     assert out["failed"] == 0
@@ -179,7 +180,7 @@ def test_parallel_enrich_respects_inflight_limit(conn, monkeypatch):
     _insert_papers_with_dois(conn, 20)
     cfg = _make_cfg(workers=8, inflight=2)
 
-    pipeline.run_enrich(conn, cfg)
+    pipeline.run_enrich(conn, cfg, sources=["crossref"])
     # No more than 2 requests in flight simultaneously, despite 8 workers.
     assert fake.max_observed_inflight <= 2
 
@@ -192,11 +193,11 @@ def test_parallel_enrich_idempotent_on_rerun(conn, monkeypatch):
     _insert_papers_with_dois(conn, 5)
     cfg = _make_cfg(workers=3, inflight=3)
 
-    pipeline.run_enrich(conn, cfg)
+    pipeline.run_enrich(conn, cfg, sources=["crossref"])
     first_calls = fake.total_calls
     assert first_calls == 5
 
-    out2 = pipeline.run_enrich(conn, cfg)
+    out2 = pipeline.run_enrich(conn, cfg, sources=["crossref"])["crossref"]
     assert out2["enriched"] == 0
     # Second-run main thread recognized all papers as fresh; no new
     # HTTP calls were made.
@@ -231,7 +232,7 @@ def test_parallel_enrich_token_bucket_caps_rate(conn, monkeypatch):
     cfg.crossref.rps_burst = 10.0
 
     start = time.monotonic()
-    out = pipeline.run_enrich(conn, cfg)
+    out = pipeline.run_enrich(conn, cfg, sources=["crossref"])["crossref"]
     elapsed = time.monotonic() - start
 
     assert out["enriched"] == N
@@ -270,7 +271,7 @@ def test_parallel_enrich_max_rps_zero_disables_bucket(conn, monkeypatch):
     import time
 
     start = time.monotonic()
-    out = pipeline.run_enrich(conn, cfg)
+    out = pipeline.run_enrich(conn, cfg, sources=["crossref"])["crossref"]
     elapsed = time.monotonic() - start
 
     assert out["enriched"] == 20
@@ -373,7 +374,7 @@ def test_parallel_enrich_failed_row_in_cooldown_is_skipped(conn, monkeypatch):
     cfg = _make_cfg(workers=2, inflight=2)
     cfg.crossref.retry_cooldown_seconds = 3600
 
-    out = pipeline.run_enrich(conn, cfg)
+    out = pipeline.run_enrich(conn, cfg, sources=["crossref"])["crossref"]
     assert out["enriched"] == 0
     assert out["skipped"] == 1  # stuck failed row was skipped in cooldown
     assert fake.total_calls == 0  # no HTTP call issued
@@ -425,7 +426,7 @@ def test_parallel_enrich_failed_row_retried_after_cooldown(conn, monkeypatch):
     cfg = _make_cfg(workers=2, inflight=2)
     cfg.crossref.retry_cooldown_seconds = 3600  # 1 hour, any reasonable value
 
-    out = pipeline.run_enrich(conn, cfg)
+    out = pipeline.run_enrich(conn, cfg, sources=["crossref"])["crossref"]
     # The previously-stuck row should now be retried and succeed.
     assert out["enriched"] == 1
     assert fake.total_calls == 1
@@ -452,7 +453,7 @@ def test_parallel_enrich_no_doi_writes_no_doi_status(conn, monkeypatch):
     )
     cfg = _make_cfg()
 
-    out = pipeline.run_enrich(conn, cfg)
+    out = pipeline.run_enrich(conn, cfg, sources=["crossref"])["crossref"]
     assert out["enriched"] == 0
     assert out["skipped"] == 1
     assert fake.total_calls == 0

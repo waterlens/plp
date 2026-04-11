@@ -26,16 +26,20 @@ from plp.normalize import (
 )
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 # Abstract provenance priority: the higher, the harder to replace.
-# arXiv abstracts are preferred over Crossref; Crossref only wins when
-# there's no abstract at all (or when replacing an earlier Crossref).
+# Rationale:
+#   - arxiv    (4) — author-deposited preprint text, most authoritative.
+#   - crossref (3) — publisher-deposited metadata, reliable.
+#   - openalex (2) — aggregator; text reconstructed from secondary sources.
+#   - dblp     (1) — never supplies abstracts; ranked low as a safety net.
 ABSTRACT_PRIORITY: dict[str, int] = {
-    "arxiv": 3,
-    "dblp": 2,       # dblp never actually supplies abstracts but rank it anyway
-    "crossref": 1,
+    "arxiv": 4,
+    "crossref": 3,
+    "openalex": 2,
+    "dblp": 1,
 }
 
 
@@ -116,11 +120,17 @@ CREATE TABLE IF NOT EXISTS papers (
 
     -- per-paper lease-based claims used by parallel workers to avoid
     -- double work. Each acquired claim stamps a token and an expiry;
-    -- expired tokens are reclaimable by any worker.
+    -- expired tokens are reclaimable by any worker. Each enrichment
+    -- source gets its own lock so a Crossref enrichment and an
+    -- OpenAlex enrichment on the same paper can run in parallel.
     classify_claim_token         TEXT,
     classify_claim_expires_at    TEXT,
     enrich_claim_token           TEXT,
-    enrich_claim_expires_at      TEXT
+    enrich_claim_expires_at      TEXT,
+    openalex_claim_token         TEXT,
+    openalex_claim_expires_at    TEXT,
+    arxiv_enrich_claim_token     TEXT,
+    arxiv_enrich_claim_expires_at TEXT
 );
 
 -- partial unique indexes (NULL values don't collide)
@@ -203,6 +213,34 @@ CREATE TABLE IF NOT EXISTS acm_index (
     reason            TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_acm_status ON acm_index(status);
+
+CREATE TABLE IF NOT EXISTS openalex_enrichment (
+    paper_id        INTEGER PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
+    openalex_id     TEXT,        -- e.g. "W2763895533"
+    doi             TEXT,
+    work_url        TEXT,        -- https://openalex.org/W...
+    venue_name      TEXT,
+    publisher       TEXT,
+    type            TEXT,
+    year            INTEGER,
+    enriched_at     TEXT NOT NULL,
+    input_hash      TEXT,
+    status          TEXT NOT NULL,   -- enriched|no-doi|not-found|ambiguous|failed
+    note            TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_openalex_status ON openalex_enrichment(status);
+
+CREATE TABLE IF NOT EXISTS arxiv_enrichment (
+    paper_id        INTEGER PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
+    arxiv_id        TEXT,
+    published_date  TEXT,
+    pdf_url         TEXT,
+    enriched_at     TEXT NOT NULL,
+    input_hash      TEXT,
+    status          TEXT NOT NULL,   -- enriched|not-found|ambiguous|failed
+    note            TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_arxiv_enrich_status ON arxiv_enrichment(status);
 """
 
 
@@ -280,6 +318,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "classify_claim_expires_at",
         "enrich_claim_token",
         "enrich_claim_expires_at",
+        "openalex_claim_token",
+        "openalex_claim_expires_at",
+        "arxiv_enrich_claim_token",
+        "arxiv_enrich_claim_expires_at",
     ):
         if col not in existing_cols:
             conn.execute(f"ALTER TABLE papers ADD COLUMN {col} TEXT")
@@ -813,6 +855,64 @@ def release_enrich_claim(
     )
 
 
+def try_acquire_openalex_claim(
+    conn: sqlite3.Connection,
+    *,
+    paper_id: int,
+    token: str,
+    lease_seconds: int,
+) -> bool:
+    return _try_acquire_claim(
+        conn,
+        paper_id=paper_id,
+        token=token,
+        lease_seconds=lease_seconds,
+        token_col="openalex_claim_token",
+        expires_col="openalex_claim_expires_at",
+    )
+
+
+def release_openalex_claim(
+    conn: sqlite3.Connection, *, paper_id: int, token: str
+) -> None:
+    _release_claim(
+        conn,
+        paper_id=paper_id,
+        token=token,
+        token_col="openalex_claim_token",
+        expires_col="openalex_claim_expires_at",
+    )
+
+
+def try_acquire_arxiv_enrich_claim(
+    conn: sqlite3.Connection,
+    *,
+    paper_id: int,
+    token: str,
+    lease_seconds: int,
+) -> bool:
+    return _try_acquire_claim(
+        conn,
+        paper_id=paper_id,
+        token=token,
+        lease_seconds=lease_seconds,
+        token_col="arxiv_enrich_claim_token",
+        expires_col="arxiv_enrich_claim_expires_at",
+    )
+
+
+def release_arxiv_enrich_claim(
+    conn: sqlite3.Connection, *, paper_id: int, token: str
+) -> None:
+    _release_claim(
+        conn,
+        paper_id=paper_id,
+        token=token,
+        token_col="arxiv_enrich_claim_token",
+        expires_col="arxiv_enrich_claim_expires_at",
+    )
+
+
 def load_all_papers(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return conn.execute(
         "SELECT * FROM papers ORDER BY COALESCE(published, ''), id"
@@ -1005,6 +1105,152 @@ def load_crossref_by_paper_ids(
 
 
 # ---------------------------------------------------------------------------
+# openalex_enrichment
+
+
+def get_openalex_row(
+    conn: sqlite3.Connection, paper_id: int
+) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM openalex_enrichment WHERE paper_id = ?", (paper_id,)
+    ).fetchone()
+
+
+def upsert_openalex_enrichment(
+    conn: sqlite3.Connection,
+    *,
+    paper_id: int,
+    openalex_id: Optional[str],
+    doi: Optional[str],
+    work_url: Optional[str],
+    venue_name: Optional[str],
+    publisher: Optional[str],
+    type_: Optional[str],
+    year: Optional[int],
+    input_hash: str,
+    status: str,
+    note: Optional[str] = None,
+) -> None:
+    now = utcnow_iso()
+    with transaction(conn):
+        conn.execute(
+            """
+            INSERT INTO openalex_enrichment (
+                paper_id, openalex_id, doi, work_url, venue_name, publisher,
+                type, year, enriched_at, input_hash, status, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(paper_id) DO UPDATE SET
+                openalex_id = excluded.openalex_id,
+                doi         = excluded.doi,
+                work_url    = excluded.work_url,
+                venue_name  = excluded.venue_name,
+                publisher   = excluded.publisher,
+                type        = excluded.type,
+                year        = excluded.year,
+                enriched_at = excluded.enriched_at,
+                input_hash  = excluded.input_hash,
+                status      = excluded.status,
+                note        = excluded.note
+            """,
+            (
+                paper_id,
+                openalex_id,
+                doi,
+                work_url,
+                venue_name,
+                publisher,
+                type_,
+                year,
+                now,
+                input_hash,
+                status,
+                note,
+            ),
+        )
+
+
+def load_openalex_by_paper_ids(
+    conn: sqlite3.Connection, paper_ids: Iterable[int]
+) -> dict[int, sqlite3.Row]:
+    ids = list(paper_ids)
+    if not ids:
+        return {}
+    placeholders = ",".join("?" * len(ids))
+    rows = conn.execute(
+        f"SELECT * FROM openalex_enrichment WHERE paper_id IN ({placeholders})",
+        ids,
+    ).fetchall()
+    return {r["paper_id"]: r for r in rows}
+
+
+# ---------------------------------------------------------------------------
+# arxiv_enrichment (title-search)
+
+
+def get_arxiv_enrichment_row(
+    conn: sqlite3.Connection, paper_id: int
+) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM arxiv_enrichment WHERE paper_id = ?", (paper_id,)
+    ).fetchone()
+
+
+def upsert_arxiv_enrichment(
+    conn: sqlite3.Connection,
+    *,
+    paper_id: int,
+    arxiv_id: Optional[str],
+    published_date: Optional[str],
+    pdf_url: Optional[str],
+    input_hash: str,
+    status: str,
+    note: Optional[str] = None,
+) -> None:
+    now = utcnow_iso()
+    with transaction(conn):
+        conn.execute(
+            """
+            INSERT INTO arxiv_enrichment (
+                paper_id, arxiv_id, published_date, pdf_url,
+                enriched_at, input_hash, status, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(paper_id) DO UPDATE SET
+                arxiv_id       = excluded.arxiv_id,
+                published_date = excluded.published_date,
+                pdf_url        = excluded.pdf_url,
+                enriched_at    = excluded.enriched_at,
+                input_hash     = excluded.input_hash,
+                status         = excluded.status,
+                note           = excluded.note
+            """,
+            (
+                paper_id,
+                arxiv_id,
+                published_date,
+                pdf_url,
+                now,
+                input_hash,
+                status,
+                note,
+            ),
+        )
+
+
+def load_arxiv_enrichment_by_paper_ids(
+    conn: sqlite3.Connection, paper_ids: Iterable[int]
+) -> dict[int, sqlite3.Row]:
+    ids = list(paper_ids)
+    if not ids:
+        return {}
+    placeholders = ",".join("?" * len(ids))
+    rows = conn.execute(
+        f"SELECT * FROM arxiv_enrichment WHERE paper_id IN ({placeholders})",
+        ids,
+    ).fetchall()
+    return {r["paper_id"]: r for r in rows}
+
+
+# ---------------------------------------------------------------------------
 # acm_index
 
 
@@ -1133,22 +1379,43 @@ def stats(
         for s in _json_load_list(r["sources"]):
             source_counts[s] = source_counts.get(s, 0) + 1
 
-    if args:
-        crossref_total = conn.execute(
-            f"SELECT COUNT(*) FROM crossref_enrichment WHERE status='enriched' AND paper_id IN ({placeholders})",
-            args,
+    def _count_enriched(table: str) -> int:
+        if args:
+            return conn.execute(
+                f"SELECT COUNT(*) FROM {table} "
+                f"WHERE status='enriched' AND paper_id IN ({placeholders})",
+                args,
+            ).fetchone()[0]
+        return conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE status='enriched'"
         ).fetchone()[0]
+
+    crossref_total = _count_enriched("crossref_enrichment")
+    openalex_total = _count_enriched("openalex_enrichment")
+    arxiv_enrich_total = _count_enriched("arxiv_enrichment")
+    if args:
         acm_total = conn.execute(
-            f"SELECT COUNT(*) FROM acm_index WHERE status='indexed' AND paper_id IN ({placeholders})",
+            f"SELECT COUNT(*) FROM acm_index "
+            f"WHERE status='indexed' AND paper_id IN ({placeholders})",
             args,
         ).fetchone()[0]
     else:
-        crossref_total = conn.execute(
-            "SELECT COUNT(*) FROM crossref_enrichment WHERE status='enriched'"
-        ).fetchone()[0]
         acm_total = conn.execute(
             "SELECT COUNT(*) FROM acm_index WHERE status='indexed'"
         ).fetchone()[0]
+
+    # Abstracts broken down by provenance — useful to see which
+    # enricher is actually moving the needle.
+    abs_by_source_sql = (
+        "SELECT abstract_source, COUNT(*) AS n FROM papers "
+        f"{where_paper} "
+        f"{'AND' if args else 'WHERE'} abstract IS NOT NULL "
+        "GROUP BY abstract_source"
+    )
+    abs_by_source = {
+        (r["abstract_source"] or "unknown"): r["n"]
+        for r in conn.execute(abs_by_source_sql, args).fetchall()
+    }
 
     cache_rows = conn.execute(
         "SELECT COUNT(*) AS n, SUM(CASE WHEN expires_at > ? THEN 1 ELSE 0 END) AS fresh FROM request_cache",
@@ -1161,7 +1428,10 @@ def stats(
         "unclassified": unclassified,
         "classification_failed": class_failed,
         "crossref_enriched": crossref_total,
+        "openalex_enriched": openalex_total,
+        "arxiv_enriched": arxiv_enrich_total,
         "acm_indexed": acm_total,
+        "abstracts_by_source": abs_by_source,
         "by_topic": {r["topic"]: r["n"] for r in by_topic_rows},
         "by_source": source_counts,
         "cache_total": cache_rows["n"] or 0,
@@ -1200,7 +1470,10 @@ def _empty_stats() -> dict[str, Any]:
         "unclassified": 0,
         "classification_failed": 0,
         "crossref_enriched": 0,
+        "openalex_enriched": 0,
+        "arxiv_enriched": 0,
         "acm_indexed": 0,
+        "abstracts_by_source": {},
         "by_topic": {},
         "by_source": {},
         "cache_total": 0,

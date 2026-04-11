@@ -342,6 +342,37 @@ every tick.
 Classification does **not** become stale when source URL, PDF URL,
 `fetched_at`, or any other non-prompt field changes.
 
+## Enrichment sources
+
+`plp` supports three metadata enrichers, all of them opt-in and
+running in parallel:
+
+1. **Crossref** — publisher-deposited metadata, including JATS
+   abstracts from members that deposit them.
+2. **OpenAlex** — aggregator that has reconstructed abstracts for
+   many older CS papers Crossref lacks. Good backfill for 1990s-2010s
+   DBLP papers.
+3. **arXiv title-search** — for DBLP-only papers whose published
+   version is also on arXiv as a preprint. Slow (3s politeness delay)
+   but picks up arXiv-quality abstracts.
+
+All three share the same plumbing — per-paper claims, retry cooldown,
+TokenBucket rate limiting, input-hash based staleness, and the
+`update_paper_abstract` priority merge. **The classifier reads
+whatever abstract landed on `papers.abstract` regardless of which
+enricher put it there**: the provenance priority is
+`arxiv (4) > crossref (3) > openalex (2) > dblp (1)`, so a higher-
+priority source always wins, and the classifier's input hash is
+cleared whenever a new abstract is written — so enrichment
+automatically cascades into a reclassification on the next
+`plp classify` run.
+
+`plp enrich` runs every enabled enricher in sequence: Crossref →
+OpenAlex → arXiv. Use `plp enrich --source <name>` (repeatable) to
+restrict to a subset. Each enricher has its own config block, its
+own enrichment table (`crossref_enrichment`, `openalex_enrichment`,
+`arxiv_enrichment`), and its own claim columns on `papers`.
+
 ## Crossref enrichment (optional)
 
 Crossref is a metadata enricher, **not** a discovery source. It runs
@@ -429,6 +460,132 @@ license, not CC-BY). For this reason:
 Whenever you publish a derivative dataset that includes abstracts,
 check the publisher's terms for each DOI. `plp` gives you the
 provenance; the licensing decision is yours.
+
+## OpenAlex enrichment (optional)
+
+[OpenAlex](https://docs.openalex.org/) is a free, open metadata
+graph. It reconstructs abstracts from a number of secondary sources
+(including what Microsoft Academic Graph used to host), so it tends
+to cover a lot of older CS papers where Crossref has nothing. For
+our use case — PL venues with a heavy tail of pre-2015 OOPSLA/PLDI
+proceedings — OpenAlex is the most useful filler.
+
+Enable it in `config.yaml`:
+
+```yaml
+openalex:
+  enabled: true
+  mailto: you@example.org       # joins the polite pool
+  enrich_from_doi: true
+  search_by_title_fallback: false
+  max_workers: 5
+  max_inflight_requests: 5
+  max_rps: 10.0
+```
+
+`plp enrich` (or `plp enrich --source openalex`) walks every paper
+that needs enrichment and:
+
+- **with DOI** — calls `GET /works/doi:<DOI>`, stores the result in
+  `openalex_enrichment`, and reconstructs the paper's abstract from
+  `abstract_inverted_index`.
+- **without DOI and `search_by_title_fallback: true`** — calls
+  `GET /works?filter=title.search:<normalized>` and accepts only a
+  single candidate whose normalized title exactly matches (same
+  conservative rule as Crossref's title fallback).
+
+### Abstract provenance
+
+OpenAlex-sourced abstracts land in `papers.abstract` with
+`abstract_source = "openalex"`. The priority merge ensures:
+
+| Existing `abstract_source` | OpenAlex returns abstract | Result |
+|----------------------------|---------------------------|--------|
+| `arxiv`                    | yes                       | **kept** — arXiv (4) > openalex (2) |
+| `crossref`                 | yes                       | **kept** — crossref (3) > openalex (2) |
+| `openalex`, shorter        | yes, longer               | replaced with newer openalex |
+| `None` (no abstract)       | yes                       | OpenAlex fills the slot |
+
+When OpenAlex actually writes a new abstract, `classification_input_hash`
+is cleared, and the next `plp classify` reconsiders the paper
+against its new content.
+
+### Rate limiting & politeness
+
+OpenAlex publishes a 10 req/sec soft ceiling for all users; the
+polite pool (via `mailto`) doesn't change the numeric limit, just
+queueing priority. `plp`'s default `max_rps: 10.0` sits right at
+that ceiling, so set `mailto` to avoid being deprioritized. Anonymous
+users should drop `max_workers` and `max_inflight_requests` to 2.
+
+### Abstract reconstruction notes
+
+OpenAlex stores abstracts as an inverted index (`{word: [position, …]}`).
+`plp` reconstructs text by flattening positions and joining on spaces.
+This is lossy at the **formatting** level (you lose paragraph breaks,
+emphasis, math), but the words are exactly those the paper author
+deposited. The reconstructed text is enough for a language model to
+classify against — which is its only job in `plp`.
+
+## arXiv title-search enrichment (optional)
+
+For papers whose **published** version is in the DB via DBLP but
+whose **preprint** is on arXiv (common for most POPL / PLDI / ICFP
+work of the past decade), `plp` can run a title-search against the
+arXiv API and pull the preprint's abstract.
+
+Enable it in `config.yaml`:
+
+```yaml
+arxiv:
+  # ...existing discovery-fetcher settings...
+  enrich:
+    enabled: true
+    max_workers: 1              # arXiv's strict 3s politeness delay
+    max_inflight_requests: 1
+    max_rps: 0.3                # ~ 1 req per 3 seconds
+    request_delay_seconds: 3.0
+```
+
+`plp enrich --source arxiv` walks every paper that doesn't already
+have an `arxiv_id` and runs `GET /api/query?search_query=ti:"<normalized title>"`.
+A match is accepted only if:
+
+- exactly one candidate has the same normalized title, AND
+- the candidate's year is within ±1 of the query paper's year
+  (preprints typically predate the conference version by 6-18 months).
+
+On a match, `plp`:
+
+1. Writes the result to `arxiv_enrichment` with `status = enriched`.
+2. Backfills the paper's `arxiv_id` column if it was empty.
+3. Calls `update_paper_abstract(source="arxiv")` — **arXiv priority
+   is 4, higher than Crossref and OpenAlex**, so this always wins.
+4. Clears `classification_input_hash` so the classifier reconsiders
+   the paper on its next pass.
+
+### Why this enricher is slow
+
+arXiv's published politeness policy asks for **at least 3 seconds
+between requests**, and they're serious about it. The defaults
+(`max_workers: 1, max_inflight_requests: 1, max_rps: 0.3`) respect
+that. At one paper per 3 seconds, enriching 2,000 DBLP papers takes
+~100 minutes — so treat arXiv title-search as a background batch
+job, not something you run interactively after a fetch. Skip
+logic is aggressive: papers that already have an `arxiv_id` are
+marked as "already has arxiv_id" in the main thread with no HTTP
+call at all, so only true DBLP-only papers actually hit the wire.
+
+### Provenance cascading
+
+arXiv title-search abstracts land with `abstract_source = "arxiv"`
+and priority 4. This means:
+
+- If a paper had a Crossref or OpenAlex abstract, arXiv will
+  **replace it** (arxiv > crossref > openalex).
+- If a paper had an existing arxiv abstract (from the discovery
+  fetcher), that one was already priority 4; the new one only wins
+  if it's strictly longer.
 
 ## ACM Digital Library indexing
 

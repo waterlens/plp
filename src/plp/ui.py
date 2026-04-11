@@ -36,6 +36,7 @@ SOURCE_COLORS: dict[str, str] = {
     "arxiv": typer.colors.CYAN,
     "dblp": typer.colors.MAGENTA,
     "crossref": typer.colors.BLUE,
+    "openalex": typer.colors.BRIGHT_BLUE,
     "acm": typer.colors.GREEN,
 }
 
@@ -243,12 +244,13 @@ def render_fetch(result: dict[str, Any]) -> None:
         muted("(no sources ran)")
 
 
-def render_enrich(result: dict[str, Any]) -> None:
+def _render_enrich_source(source_name: str, result: dict[str, Any]) -> None:
+    """Render one enricher's counters with a source-tagged heading."""
     status = result.get("status")
     if status == "disabled":
-        muted("crossref enrichment disabled in config")
+        muted(f"{source_name} enrichment disabled in config")
         return
-    success("crossref enrich complete")
+    success(f"{source_name} enrich complete")
     pairs: list[tuple[str, Any, Optional[str]]] = [
         ("enriched", _fmt_int(result.get("enriched", 0)),
             C_OK if result.get("enriched") else C_MUTED),
@@ -269,6 +271,26 @@ def render_enrich(result: dict[str, Any]) -> None:
         pairs.append(("workers", _fmt_int(result["workers"]), C_ACCENT))
         pairs.append(("max in-flight", _fmt_int(result.get("max_inflight", 0)), C_ACCENT))
     kv_block(pairs)
+
+
+def render_enrich(result: dict[str, Any]) -> None:
+    """Render the multi-source enrich result dict.
+
+    The pipeline returns ``{"crossref": {...}, "openalex": {...}, "arxiv": {...}}``
+    where each sub-dict has its own counters. We render each present
+    source in order. For backward compat: if the dict looks like a
+    flat single-source payload (has an ``enriched`` key at the top
+    level), render it as Crossref.
+    """
+    # Back-compat: flat single-source dict.
+    if "enriched" in result and "crossref" not in result:
+        _render_enrich_source("crossref", result)
+        return
+    # Multi-source dict: render each present source with a colored
+    # heading to separate them visually.
+    for source_name in ("crossref", "openalex", "arxiv"):
+        if source_name in result:
+            _render_enrich_source(source_name, result[source_name])
 
 
 def render_acm(result: dict[str, Any]) -> None:
@@ -365,6 +387,10 @@ def render_stats(payload: dict[str, Any]) -> None:
     enriched = papers.get("crossref_enriched", 0)
     acm_indexed = papers.get("acm_indexed", 0)
 
+    openalex_enriched = papers.get("openalex_enriched", 0)
+    arxiv_enriched = papers.get("arxiv_enriched", 0)
+    abs_by_source = papers.get("abstracts_by_source") or {}
+
     heading("Papers")
     kv_block(
         [
@@ -377,10 +403,23 @@ def render_stats(payload: dict[str, Any]) -> None:
                 C_ERR if failed else C_MUTED),
             ("crossref enriched", _fmt_int(enriched),
                 C_INFO if enriched else C_MUTED),
+            ("openalex enriched", _fmt_int(openalex_enriched),
+                C_INFO if openalex_enriched else C_MUTED),
+            ("arxiv enriched", _fmt_int(arxiv_enriched),
+                C_INFO if arxiv_enriched else C_MUTED),
             ("acm indexed", _fmt_int(acm_indexed),
                 C_OK if acm_indexed else C_MUTED),
         ]
     )
+
+    if abs_by_source:
+        heading("Abstracts by source")
+        kv_block(
+            [
+                (src, _fmt_int(n), source_color(src) or C_ACCENT)
+                for src, n in sorted(abs_by_source.items(), key=lambda kv: -kv[1])
+            ]
+        )
 
     by_topic = papers.get("by_topic") or {}
     if by_topic:

@@ -15,6 +15,22 @@ arxiv:
   max_pages: 10
   refresh_window_days: 120
   request_delay_seconds: 3.0
+  # Title-search-based arXiv enricher (opt-in). Looks up papers by
+  # their normalized title to find a matching preprint. Fills in
+  # abstracts for DBLP-only papers whose published version is also
+  # on arXiv. Respects arXiv's strict 3-second politeness delay.
+  enrich:
+    enabled: false
+    request_delay_seconds: 3.0
+    request_timeout_seconds: 60
+    max_retries: 2
+    max_title_search_results: 5
+    max_workers: 1
+    max_inflight_requests: 1
+    max_rps: 0.3
+    rps_burst: 1
+    lease_timeout_seconds: 300
+    retry_cooldown_seconds: 3600
 
 dblp:
   enabled: true
@@ -113,6 +129,26 @@ crossref:
   # Retry cooldown for ``failed`` enrichment rows. Without this,
   # 429/network errors would pin the input hash and the row would be
   # skipped forever. Mirrors classifier.retry_cooldown_seconds.
+  retry_cooldown_seconds: 3600
+
+openalex:
+  enabled: false              # opt-in: fills in abstracts Crossref lacks
+  mailto: null                # set to your email for the polite pool
+  request_delay_seconds: 0.0
+  request_timeout_seconds: 30
+  cache_ttl_days: 30
+  search_cache_ttl_days: 3
+  enrich_from_doi: true
+  search_by_title_fallback: false
+  max_title_search_results: 5
+  max_retries: 2
+  # OpenAlex publishes a 10 req/sec soft limit. The TokenBucket below
+  # is the real shaper; anonymous users can drop max_workers to 2.
+  max_workers: 5
+  max_inflight_requests: 5
+  max_rps: 10.0
+  rps_burst: null
+  lease_timeout_seconds: 300
   retry_cooldown_seconds: 3600
 
 acm:

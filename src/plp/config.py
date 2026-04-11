@@ -78,6 +78,31 @@ DEFAULT_DBLP_DUMP_VENUES: list[dict[str, Any]] = [
 
 
 @dataclass
+class ArxivEnrichConfig:
+    """Title-search-based arXiv enricher.
+
+    Unlike the discovery fetcher above, this one takes an individual
+    paper (which may have no arXiv id) and queries arXiv's title index
+    to find a matching preprint. Used to fill in abstracts for
+    DBLP-only papers whose published version is also on arXiv.
+    """
+
+    enabled: bool = False
+    # arXiv's polite-usage policy asks for 3s between requests, so
+    # title-search has to run slowly. Keep concurrency at 1 by default.
+    request_delay_seconds: float = 3.0
+    request_timeout_seconds: float = 60.0
+    max_retries: int = 2
+    max_title_search_results: int = 5
+    max_workers: int = 1
+    max_inflight_requests: int = 1
+    max_rps: float = 0.3  # ~ 1 request per 3 seconds
+    rps_burst: Optional[float] = 1
+    lease_timeout_seconds: int = 300
+    retry_cooldown_seconds: int = 3600
+
+
+@dataclass
 class ArxivConfig:
     enabled: bool = True
     categories: list[str] = field(default_factory=lambda: ["cs.PL"])
@@ -86,6 +111,8 @@ class ArxivConfig:
     refresh_window_days: int = 120
     request_delay_seconds: float = 3.0
     base_url: str = "https://export.arxiv.org/api/query"
+    # Title-search-based enricher (opt-in). See ArxivEnrichConfig above.
+    enrich: ArxivEnrichConfig = field(default_factory=ArxivEnrichConfig)
 
 
 @dataclass
@@ -247,6 +274,44 @@ class CrossrefConfig:
 
 
 @dataclass
+class OpenAlexConfig:
+    """Enrichment settings for the OpenAlex REST API.
+
+    OpenAlex (https://docs.openalex.org/) is a free, open metadata
+    graph. Its value for ``plp`` is the ``abstract_inverted_index``
+    field — OpenAlex has reconstructed abstracts for many older CS
+    papers where Crossref has nothing. We only hit the API for
+    papers that already exist in the DB; OpenAlex is an enricher,
+    not a discovery source.
+    """
+
+    enabled: bool = False
+    mailto: Optional[str] = None  # joins the polite pool
+    base_url: str = "https://api.openalex.org"
+    # The TokenBucket + in-flight semaphore combo is the real rate
+    # shaper; request_delay_seconds is an extra safety margin for
+    # anonymous users.
+    request_delay_seconds: float = 0.0
+    request_timeout_seconds: float = 30.0
+    max_retries: int = 2
+    cache_ttl_days: int = 30
+    search_cache_ttl_days: int = 3
+    enrich_from_doi: bool = True
+    search_by_title_fallback: bool = False
+    max_title_search_results: int = 5
+    # OpenAlex's published policy:
+    # https://docs.openalex.org/how-to-use-the-api/rate-limits-and-authentication
+    # 10 req/sec is a soft ceiling for all users; the polite pool (via
+    # mailto) just guarantees better queueing. Defaults match.
+    max_workers: int = 5
+    max_inflight_requests: int = 5
+    max_rps: float = 10.0
+    rps_burst: Optional[float] = None
+    lease_timeout_seconds: int = 300
+    retry_cooldown_seconds: int = 3600
+
+
+@dataclass
 class AcmConfig:
     enabled: bool = True
     doi_prefixes: list[str] = field(default_factory=lambda: ["10.1145/"])
@@ -292,6 +357,7 @@ class Config:
     arxiv: ArxivConfig = field(default_factory=ArxivConfig)
     dblp: DblpConfig = field(default_factory=DblpConfig)
     crossref: CrossrefConfig = field(default_factory=CrossrefConfig)
+    openalex: OpenAlexConfig = field(default_factory=OpenAlexConfig)
     acm: AcmConfig = field(default_factory=AcmConfig)
     cache: CacheConfig = field(default_factory=CacheConfig)
     classifier: ClassifierConfig = field(default_factory=ClassifierConfig)
@@ -367,6 +433,22 @@ arxiv:
   max_pages: 10
   refresh_window_days: 120
   request_delay_seconds: 3.0
+  # Title-search-based arXiv enricher (opt-in). Looks up papers by
+  # their normalized title to find a matching preprint. Fills in
+  # abstracts for DBLP-only papers whose published version is also
+  # on arXiv. Respects arXiv's strict 3-second politeness delay.
+  enrich:
+    enabled: false
+    request_delay_seconds: 3.0
+    request_timeout_seconds: 60
+    max_retries: 2
+    max_title_search_results: 5
+    max_workers: 1
+    max_inflight_requests: 1
+    max_rps: 0.3
+    rps_burst: 1
+    lease_timeout_seconds: 300
+    retry_cooldown_seconds: 3600
 
 dblp:
   enabled: true
@@ -465,6 +547,26 @@ crossref:
   # Retry cooldown for ``failed`` enrichment rows. Without this,
   # 429/network errors would pin the input hash and the row would be
   # skipped forever. Mirrors classifier.retry_cooldown_seconds.
+  retry_cooldown_seconds: 3600
+
+openalex:
+  enabled: false              # opt-in: fills in abstracts Crossref lacks
+  mailto: null                # set to your email for the polite pool
+  request_delay_seconds: 0.0
+  request_timeout_seconds: 30
+  cache_ttl_days: 30
+  search_cache_ttl_days: 3
+  enrich_from_doi: true
+  search_by_title_fallback: false
+  max_title_search_results: 5
+  max_retries: 2
+  # OpenAlex publishes a 10 req/sec soft limit. The TokenBucket below
+  # is the real shaper; anonymous users can drop max_workers to 2.
+  max_workers: 5
+  max_inflight_requests: 5
+  max_rps: 10.0
+  rps_burst: null
+  lease_timeout_seconds: 300
   retry_cooldown_seconds: 3600
 
 acm:

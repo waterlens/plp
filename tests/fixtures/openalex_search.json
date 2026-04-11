@@ -1,0 +1,25 @@
+{
+  "meta": {"count": 1},
+  "results": [
+    {
+      "id": "https://openalex.org/W4390210001",
+      "doi": "https://doi.org/10.1145/3632843",
+      "title": "Ramsey Quantifiers in Linear Arithmetics",
+      "display_name": "Ramsey Quantifiers in Linear Arithmetics",
+      "publication_year": 2024,
+      "type": "journal-article",
+      "host_venue": {
+        "display_name": "Proc. ACM Program. Lang.",
+        "publisher": "Association for Computing Machinery"
+      },
+      "abstract_inverted_index": {
+        "An": [0],
+        "abstract": [1],
+        "from": [2],
+        "the": [3],
+        "search": [4],
+        "response.": [5]
+      }
+    }
+  ]
+}

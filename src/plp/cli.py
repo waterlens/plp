@@ -11,6 +11,7 @@ from plp import db, ui
 from plp.cache import RequestCache
 from plp.config import Config, load_config, write_example_config
 from plp.pipeline import (
+    VALID_ENRICH_SOURCES,
     StopFlag,
     install_sigint_handler,
     run_acm_index,
@@ -175,6 +176,15 @@ def fetch(
 @app.command()
 def enrich(
     config: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
+    source: Optional[list[str]] = typer.Option(
+        None,
+        "--source",
+        help=(
+            "Limit to named enricher(s). Allowed: "
+            f"{', '.join(VALID_ENRICH_SOURCES)}. "
+            "May be given multiple times. Default: every enabled enricher."
+        ),
+    ),
     force: bool = typer.Option(
         False, "--force", help="Re-enrich every paper regardless of stored hash."
     ),
@@ -182,17 +192,28 @@ def enrich(
         False,
         "--refresh",
         "--no-cache",
-        help="Bypass the Crossref request cache for this run.",
+        help="Bypass the enrichment source's request cache for this run.",
     ),
 ) -> None:
-    """Enrich papers with Crossref DOI metadata."""
+    """Enrich papers with DOI metadata from Crossref / OpenAlex / arXiv title-search."""
+    if source:
+        bad = [s for s in source if s not in VALID_ENRICH_SOURCES]
+        if bad:
+            raise typer.BadParameter(
+                f"--source must be one of {VALID_ENRICH_SOURCES}, got {bad}"
+            )
     cfg = _load_config(config)
     conn = db.connect(cfg.db_path)
     stop_flag = StopFlag()
     install_sigint_handler(stop_flag)
     try:
         results = run_enrich(
-            conn, cfg, force=force, refresh_cache=refresh, stop_flag=stop_flag
+            conn,
+            cfg,
+            sources=list(source) if source else None,
+            force=force,
+            refresh_cache=refresh,
+            stop_flag=stop_flag,
         )
     finally:
         conn.close()
