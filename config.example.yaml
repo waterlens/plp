@@ -110,6 +110,10 @@ crossref:
   max_rps: 10.0
   rps_burst: null             # null → same as max_rps (1s of rate)
   lease_timeout_seconds: 300
+  # Retry cooldown for ``failed`` enrichment rows. Without this,
+  # 429/network errors would pin the input hash and the row would be
+  # skipped forever. Mirrors classifier.retry_cooldown_seconds.
+  retry_cooldown_seconds: 3600
 
 acm:
   enabled: true

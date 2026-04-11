@@ -237,6 +237,13 @@ class CrossrefConfig:
     max_rps: float = 10.0
     rps_burst: Optional[float] = None
     lease_timeout_seconds: int = 300
+    # When a Crossref call fails (3× 429, network error, ...) we write
+    # a ``failed`` row stamped with the current input_hash. Without a
+    # cooldown those rows would be pinned forever. This mirrors the
+    # classifier's ``retry_cooldown_seconds`` behavior: after the
+    # cooldown elapses, the ``failed`` row is retried on the next
+    # enrich pass even though its input_hash still matches.
+    retry_cooldown_seconds: int = 3600
 
 
 @dataclass
@@ -455,6 +462,10 @@ crossref:
   max_rps: 10.0
   rps_burst: null             # null → same as max_rps (1s of rate)
   lease_timeout_seconds: 300
+  # Retry cooldown for ``failed`` enrichment rows. Without this,
+  # 429/network errors would pin the input hash and the row would be
+  # skipped forever. Mirrors classifier.retry_cooldown_seconds.
+  retry_cooldown_seconds: 3600
 
 acm:
   enabled: true

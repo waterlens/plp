@@ -550,6 +550,41 @@ def _write_crossref_status(
     )
 
 
+def _is_enrich_fresh(
+    existing: Optional[sqlite3.Row],
+    current_hash: str,
+    cooldown_cutoff_iso: Optional[str],
+) -> bool:
+    """Decide whether a paper with an existing ``crossref_enrichment``
+    row should be skipped on this run.
+
+    Rules, in order:
+
+    1. No existing row → not fresh (needs processing).
+    2. Hash mismatch → not fresh (inputs changed; reprocess).
+    3. Hash match, terminal status (``enriched`` / ``not-found`` /
+       ``no-doi`` / ``ambiguous``) → **fresh**, skip.
+    4. Hash match, status ``failed``:
+       - No cooldown configured → not fresh (retry every run).
+       - ``enriched_at`` (= last attempt time, since ``upsert``
+         stamps it on every write) is **more recent** than
+         ``cooldown_cutoff_iso`` → fresh (still in cooldown).
+       - Otherwise → not fresh (cooldown elapsed, retry).
+    """
+    if existing is None:
+        return False
+    if existing["input_hash"] != current_hash:
+        return False
+    if existing["status"] != "failed":
+        return True
+    if cooldown_cutoff_iso is None:
+        return False
+    last_attempt = existing["enriched_at"]
+    if last_attempt and last_attempt > cooldown_cutoff_iso:
+        return True
+    return False
+
+
 def run_enrich(
     conn: sqlite3.Connection,
     cfg: Config,
@@ -599,6 +634,17 @@ def run_enrich(
         with counters_lock:
             counters[key] = counters.get(key, 0) + n
 
+    # Retry-cooldown cutoff: failed rows whose last attempt is newer
+    # than this timestamp stay in cooldown and are skipped. Older
+    # failed rows become eligible for retry even though their
+    # input_hash still matches.
+    cooldown_cutoff: Optional[str] = None
+    if cfg.crossref.retry_cooldown_seconds and cfg.crossref.retry_cooldown_seconds > 0:
+        cooldown_cutoff = (
+            datetime.now(timezone.utc)
+            - timedelta(seconds=cfg.crossref.retry_cooldown_seconds)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     # Main thread: plan the work list and handle "terminal" papers
     # (already-fresh, no-doi without fallback) without spawning workers.
     tasks: list[int] = []
@@ -614,11 +660,7 @@ def run_enrich(
             fallback_enabled=cfg.crossref.search_by_title_fallback,
         )
         existing = existing_map.get(paper_id)
-        if (
-            not force
-            and existing is not None
-            and existing["input_hash"] == input_hash
-        ):
+        if not force and _is_enrich_fresh(existing, input_hash, cooldown_cutoff):
             counters["skipped"] += 1
             continue
 
@@ -701,10 +743,8 @@ def run_enrich(
                     fallback_enabled=cfg.crossref.search_by_title_fallback,
                 )
                 existing_row = db.get_crossref_row(wconn, paper_id)
-                if (
-                    not force
-                    and existing_row is not None
-                    and existing_row["input_hash"] == current_hash
+                if not force and _is_enrich_fresh(
+                    existing_row, current_hash, cooldown_cutoff
                 ):
                     return "fresh"
 

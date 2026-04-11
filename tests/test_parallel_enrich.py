@@ -279,6 +279,163 @@ def test_parallel_enrich_max_rps_zero_disables_bucket(conn, monkeypatch):
     assert elapsed < 1.0
 
 
+def test_is_enrich_fresh_cooldown_rules():
+    """Unit test for the pure decision function driving skip logic."""
+    from plp.pipeline import _is_enrich_fresh
+
+    # 1. Nothing in the DB → not fresh.
+    assert _is_enrich_fresh(None, "hash-a", None) is False
+
+    # 2. Hash mismatch → not fresh.
+    class _Row:
+        def __init__(self, hash_, status, enriched_at):
+            self._d = {
+                "input_hash": hash_,
+                "status": status,
+                "enriched_at": enriched_at,
+            }
+        def __getitem__(self, k):
+            return self._d[k]
+
+    assert (
+        _is_enrich_fresh(_Row("hash-a", "enriched", "2026-04-01"), "hash-b", None)
+        is False
+    )
+
+    # 3. Hash match, terminal statuses → fresh.
+    for terminal in ("enriched", "not-found", "no-doi", "ambiguous"):
+        assert (
+            _is_enrich_fresh(_Row("h", terminal, "2026-04-01"), "h", None) is True
+        ), terminal
+
+    # 4. Hash match, status failed, no cooldown → not fresh (always retry).
+    assert (
+        _is_enrich_fresh(_Row("h", "failed", "2026-04-01"), "h", None) is False
+    )
+
+    # 5. Hash match, status failed, within cooldown → fresh.
+    # enriched_at (2026-04-10T13:00) is AFTER cutoff (2026-04-10T12:00)
+    assert (
+        _is_enrich_fresh(
+            _Row("h", "failed", "2026-04-10T13:00:00Z"),
+            "h",
+            "2026-04-10T12:00:00Z",
+        )
+        is True
+    )
+
+    # 6. Hash match, status failed, cooldown elapsed → not fresh (retry).
+    # enriched_at (2026-04-10T11:00) is BEFORE cutoff (2026-04-10T12:00)
+    assert (
+        _is_enrich_fresh(
+            _Row("h", "failed", "2026-04-10T11:00:00Z"),
+            "h",
+            "2026-04-10T12:00:00Z",
+        )
+        is False
+    )
+
+
+def test_parallel_enrich_failed_row_in_cooldown_is_skipped(conn, monkeypatch):
+    """A stuck ``failed`` row with a recent ``enriched_at`` should NOT
+    be retried while the cooldown window is active."""
+    fake = _FakeHttpClient(_CROSSREF_BODY)
+    monkeypatch.setattr(pipeline.httpx, "Client", lambda **kwargs: fake)
+
+    _insert_papers_with_dois(conn, 1)
+    # Plant a failed row stamped with NOW (i.e. well within cooldown).
+    from plp.sources.dblp.dump import _utcnow
+    from plp.sources.crossref import enrichment_input_hash
+
+    paper = conn.execute("SELECT * FROM papers WHERE id=1").fetchone()
+    input_hash = enrichment_input_hash(
+        doi=paper["doi"],
+        title=paper["title"],
+        year=paper["year"],
+        fallback_enabled=False,
+    )
+    db.upsert_crossref_enrichment(
+        conn,
+        paper_id=1,
+        doi=paper["doi"],
+        work_url=None,
+        member=None,
+        publisher=None,
+        container_title=None,
+        type_=None,
+        published_date=None,
+        crossref_indexed_at=None,
+        input_hash=input_hash,
+        status="failed",
+        note="pretend-429",
+    )
+    # enriched_at is "now" (just stamped by upsert), so cooldown active.
+    cfg = _make_cfg(workers=2, inflight=2)
+    cfg.crossref.retry_cooldown_seconds = 3600
+
+    out = pipeline.run_enrich(conn, cfg)
+    assert out["enriched"] == 0
+    assert out["skipped"] == 1  # stuck failed row was skipped in cooldown
+    assert fake.total_calls == 0  # no HTTP call issued
+
+    row = conn.execute(
+        "SELECT status FROM crossref_enrichment WHERE paper_id=1"
+    ).fetchone()
+    assert row["status"] == "failed"  # untouched
+
+
+def test_parallel_enrich_failed_row_retried_after_cooldown(conn, monkeypatch):
+    """Once the cooldown elapses, a ``failed`` row is retried on the
+    next enrich pass even though its input_hash still matches."""
+    fake = _FakeHttpClient(_CROSSREF_BODY)
+    monkeypatch.setattr(pipeline.httpx, "Client", lambda **kwargs: fake)
+
+    _insert_papers_with_dois(conn, 1)
+    from plp.sources.crossref import enrichment_input_hash
+
+    paper = conn.execute("SELECT * FROM papers WHERE id=1").fetchone()
+    input_hash = enrichment_input_hash(
+        doi=paper["doi"],
+        title=paper["title"],
+        year=paper["year"],
+        fallback_enabled=False,
+    )
+    # Seed a failed row whose enriched_at is far in the past.
+    db.upsert_crossref_enrichment(
+        conn,
+        paper_id=1,
+        doi=paper["doi"],
+        work_url=None,
+        member=None,
+        publisher=None,
+        container_title=None,
+        type_=None,
+        published_date=None,
+        crossref_indexed_at=None,
+        input_hash=input_hash,
+        status="failed",
+        note="pretend-429",
+    )
+    # Backdate enriched_at so it's clearly outside any reasonable cooldown.
+    conn.execute(
+        "UPDATE crossref_enrichment SET enriched_at=? WHERE paper_id=1",
+        ("2020-01-01T00:00:00Z",),
+    )
+
+    cfg = _make_cfg(workers=2, inflight=2)
+    cfg.crossref.retry_cooldown_seconds = 3600  # 1 hour, any reasonable value
+
+    out = pipeline.run_enrich(conn, cfg)
+    # The previously-stuck row should now be retried and succeed.
+    assert out["enriched"] == 1
+    assert fake.total_calls == 1
+
+    row = conn.execute(
+        "SELECT status FROM crossref_enrichment WHERE paper_id=1"
+    ).fetchone()
+    assert row["status"] == "enriched"
+
+
 def test_parallel_enrich_no_doi_writes_no_doi_status(conn, monkeypatch):
     """Papers without DOIs get a no-doi enrichment row without hitting
     the wire at all. This runs entirely in the main thread."""
