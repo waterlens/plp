@@ -309,23 +309,130 @@ class Classifier:
 
     # ------------------------------------------------------------------
 
+    def _build_payload_and_url(
+        self, messages: list[dict[str, str]]
+    ) -> tuple[str, dict[str, Any]]:
+        """Return the ``(url, json_payload)`` pair for the configured API style.
+
+        Two shapes are supported:
+
+        - ``chat_completions`` (default): the classic OpenAI
+          ``/chat/completions`` endpoint. Payload uses ``messages`` and
+          the response is parsed from ``choices[0].message.content``.
+        - ``responses``: OpenAI's newer ``/responses`` endpoint, which
+          uses an ``input`` array and returns an ``output_text`` field
+          (plus a structured ``output`` array). We target this path
+          when a provider's chat-completions translator is unreliable.
+        """
+        style = (self.cfg.api_style or "chat_completions").lower()
+        base = self.cfg.base_url.rstrip("/")
+
+        if style == "chat_completions":
+            payload: dict[str, Any] = {
+                "model": self.cfg.model,
+                "messages": messages,
+                "temperature": self.cfg.temperature,
+            }
+            if self.cfg.structured_json_mode:
+                payload["response_format"] = {"type": "json_object"}
+            return base + "/chat/completions", payload
+
+        if style == "responses":
+            # The Responses API accepts the same role/content turn
+            # shape via ``input``; no separate ``instructions`` field
+            # is needed because the system turn is already in there.
+            payload = {
+                "model": self.cfg.model,
+                "input": messages,
+                "temperature": self.cfg.temperature,
+            }
+            if self.cfg.structured_json_mode:
+                # Responses API nests the format hint under ``text``.
+                payload["text"] = {"format": {"type": "json_object"}}
+            return base + "/responses", payload
+
+        raise ClassifierError(
+            f"unknown classifier.api_style: {style!r} "
+            "(expected 'chat_completions' or 'responses')"
+        )
+
+    @staticmethod
+    def _extract_text_chat_completions(data: Any) -> str:
+        """Extract assistant text from a Chat Completions response body."""
+        try:
+            return data["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError) as e:
+            raise ClassifierError(f"unexpected response shape: {e}") from e
+
+    @staticmethod
+    def _extract_text_responses(data: Any) -> str:
+        """Extract assistant text from a Responses API response body.
+
+        Handles both the convenience ``output_text`` field and the
+        structured ``output[*].content[*].text`` walk. Returns an
+        empty string if no text parts are found — the caller treats
+        that as a retry-able "empty response" case.
+        """
+        if not isinstance(data, dict):
+            return ""
+        # Convenience field emitted by the Responses API for simple
+        # text output. Not all providers include it.
+        ot = data.get("output_text")
+        if isinstance(ot, str) and ot.strip():
+            return ot
+        # Walk the structured output array: a list of message
+        # objects, each with a ``content`` list of content parts.
+        out = data.get("output")
+        if isinstance(out, list):
+            chunks: list[str] = []
+            for item in out:
+                if not isinstance(item, dict):
+                    continue
+                content = item.get("content")
+                if not isinstance(content, list):
+                    continue
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    t = part.get("text")
+                    if isinstance(t, str) and t:
+                        chunks.append(t)
+                        continue
+                    # Some providers wrap text as
+                    # ``{"type": "output_text", "text": {"value": "..."}}``
+                    if isinstance(t, dict):
+                        v = t.get("value")
+                        if isinstance(v, str) and v:
+                            chunks.append(v)
+            if chunks:
+                return "".join(chunks)
+        return ""
+
     def _post_chat(self, messages: list[dict[str, str]]) -> str:
-        """POST to ``/chat/completions`` and return the raw message text."""
+        """POST to the configured endpoint and return the raw message text.
+
+        Retries on:
+          - network errors,
+          - HTTP 5xx / 429,
+          - **200 OK but empty content** (treated as a transient
+            provider glitch; logged at INFO so it's visible under
+            ``plp -v`` without being chatty by default).
+        """
         if not self.api_key:
             raise ClassifierError(
                 "classifier API key not set (set GPT_API_KEY or config.classifier.api_key)"
             )
-        url = self.cfg.base_url.rstrip("/") + "/chat/completions"
-        payload: dict[str, Any] = {
-            "model": self.cfg.model,
-            "messages": messages,
-            "temperature": self.cfg.temperature,
-        }
-        if self.cfg.structured_json_mode:
-            payload["response_format"] = {"type": "json_object"}
+        url, payload = self._build_payload_and_url(messages)
+        style = (self.cfg.api_style or "chat_completions").lower()
+        extract = (
+            self._extract_text_responses
+            if style == "responses"
+            else self._extract_text_chat_completions
+        )
 
         last_error: Optional[Exception] = None
-        for attempt in range(self.cfg.max_retries + 1):
+        total_attempts = self.cfg.max_retries + 1
+        for attempt in range(total_attempts):
             try:
                 resp = self._client.post(
                     url,
@@ -343,10 +450,26 @@ class Classifier:
                     )
                 resp.raise_for_status()
                 data = resp.json()
-                try:
-                    return data["choices"][0]["message"]["content"] or ""
-                except (KeyError, IndexError, TypeError) as e:
-                    raise ClassifierError(f"unexpected response shape: {e}") from e
+                text = extract(data)
+                if not text or not text.strip():
+                    # 200 OK but no content. Retry if we still have
+                    # attempts left; otherwise return empty and let
+                    # the validator reject it (which triggers the
+                    # repair prompt). Logging at INFO so ``plp -v``
+                    # surfaces provider flakiness without spamming
+                    # the default output.
+                    if attempt < total_attempts - 1:
+                        log.info(
+                            "classifier returned empty content (attempt %d/%d); retrying",
+                            attempt + 1,
+                            total_attempts,
+                        )
+                        continue
+                    log.info(
+                        "classifier returned empty content on final attempt"
+                    )
+                    return ""
+                return text
             except httpx.HTTPError as e:
                 last_error = e
                 log.warning("classifier request failed (attempt %d): %s", attempt, e)
@@ -372,8 +495,20 @@ class Classifier:
         if result is not None:
             return result, None
 
-        # Repair attempt: one more shot with a stricter prompt.
-        log.info("classifier output invalid (%s); retrying with repair prompt", err)
+        # First attempt failed validation. Log enough to diagnose
+        # recurrent provider-side issues: the validation error, the
+        # first 300 chars of the raw response, and whether we found
+        # a JSON object at all.
+        log.info(
+            "classifier output invalid (%s); retrying with repair prompt",
+            err,
+        )
+        log.debug(
+            "classifier raw first response (len=%d, parsed_json=%s): %r",
+            len(text),
+            data is not None,
+            text[:300],
+        )
         repair_messages = messages + [
             {"role": "assistant", "content": text},
             {"role": "user", "content": CLASSIFIER_REPAIR_PROMPT},
@@ -386,4 +521,10 @@ class Classifier:
         result2, err2 = validate_classification(data2, self.allowed_labels)
         if result2 is not None:
             return result2, None
+        log.debug(
+            "classifier raw repair response (len=%d, parsed_json=%s): %r",
+            len(text2),
+            data2 is not None,
+            text2[:300],
+        )
         return None, f"invalid response after repair: {err2 or err}"
