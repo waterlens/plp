@@ -47,7 +47,25 @@ abstract are primary evidence; venue is only weak evidence. If the
 paper is not clearly PL-related, or information is insufficient to
 decide, return the primary topic "uncategorized".
 
-You must respond with valid JSON that matches the required schema.
+Return ONLY a single JSON object with EXACTLY these fields and no
+prose before or after:
+
+{
+  "topic": "<one allowed label>",
+  "secondary_topics": ["<allowed label>", ...],
+  "confidence": <number between 0 and 1>,
+  "reason": "<one concise sentence>",
+  "keywords": ["<string>", ...]
+}
+
+Rules:
+- "topic" must be exactly one label from the allowed list.
+- "secondary_topics" may be empty; at most 3 labels; must not contain
+  the primary "topic".
+- "confidence" is a number in [0, 1].
+- "reason" is a single concise sentence explaining the primary topic.
+- "keywords" is an array of short string keywords (may be empty).
+- Use only labels from the allowed list; never invent new labels.
 """
 
 
@@ -147,8 +165,7 @@ def _build_user_message(
         f"- venue: {inputs.venue or '(unknown)'}\n"
         f"- year: {inputs.year or '(unknown)'}\n"
         f"- abstract: {inputs.abstract or '(not available)'}\n\n"
-        'Respond with JSON: {"topic": "<label>", "secondary_topics": [<labels>], '
-        '"confidence": <0..1>, "reason": "<one concise sentence>", "keywords": [<strings>]}'
+        "Return the JSON object described in the system prompt."
     )
 
 

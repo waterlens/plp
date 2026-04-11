@@ -3,6 +3,7 @@ import json
 import pytest
 
 from plp.classifier import (
+    CLASSIFIER_SYSTEM_PROMPT,
     ClassifierInputs,
     compute_input_hash,
     taxonomy_hash,
@@ -12,6 +13,24 @@ from plp.config import DEFAULT_TAXONOMY
 
 
 ALLOWED = [t["label"] for t in DEFAULT_TAXONOMY]
+
+
+def test_system_prompt_contains_explicit_schema():
+    """The first-attempt system prompt must carry the same schema
+    block the repair prompt uses, so a well-behaved model gets a
+    fully-specified contract on the first call and doesn't have to
+    wait for the repair retry to see the shape."""
+    p = CLASSIFIER_SYSTEM_PROMPT
+    # Schema body
+    assert '"topic"' in p
+    assert '"secondary_topics"' in p
+    assert '"confidence"' in p
+    assert '"reason"' in p
+    assert '"keywords"' in p
+    # Hard constraints expressed as prose rules
+    assert "at most 3" in p
+    assert "[0, 1]" in p
+    assert "never invent new labels" in p or "not invent labels" in p
 
 
 def test_validate_accepts_minimal_valid_payload():
