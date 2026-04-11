@@ -90,10 +90,8 @@ dblp:
 crossref:
   enabled: false              # opt-in: enable only if you want DOI enrichment
   mailto: null                # set to your email for the Crossref "polite pool"
-  # With mailto set, Crossref's polite pool removes the need for a
-  # per-request delay; the in-flight semaphore below is the real
-  # throttle. If you do NOT set mailto, set request_delay_seconds
-  # back to ~1.0 and cap max_inflight_requests at 2.
+  # ``max_rps`` below is now the rate shaper; leave this at 0 unless
+  # you disable the bucket (max_rps: 0).
   request_delay_seconds: 0.0
   request_timeout_seconds: 30
   cache_ttl_days: 30          # DOI metadata is stable; long TTL
@@ -102,11 +100,15 @@ crossref:
   search_by_title_fallback: false  # conservative: only enable if you need it
   max_title_search_results: 3
   max_retries: 2
-  # Bounded parallel enrichment. Defaults target the Crossref polite
-  # pool (see https://www.crossref.org/blog/announcing-changes-to-rest-api-rate-limits/).
-  # Anonymous users should drop these to 2/2.
-  max_workers: 8
-  max_inflight_requests: 8
+  # Crossref's published single-DOI limits are 10 rps and 3 concurrent
+  # (https://www.crossref.org/blog/announcing-changes-to-rest-api-rate-limits/).
+  # max_inflight_requests is the HARD concurrency cap (semaphore) and
+  # max_rps is the HARD rate cap (token bucket). Both must be honored.
+  # Set max_rps to 0 to disable the bucket entirely.
+  max_workers: 3
+  max_inflight_requests: 3
+  max_rps: 10.0
+  rps_burst: null             # null → same as max_rps (1s of rate)
   lease_timeout_seconds: 300
 
 acm:

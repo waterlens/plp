@@ -203,6 +203,82 @@ def test_parallel_enrich_idempotent_on_rerun(conn, monkeypatch):
     assert fake.total_calls == first_calls
 
 
+def test_parallel_enrich_token_bucket_caps_rate(conn, monkeypatch):
+    """With ``max_rps`` set, the total number of requests per wall-
+    clock second must never exceed the cap — even when more workers
+    than the rate would allow are available."""
+    fake = _FakeHttpClient(_CROSSREF_BODY)
+    monkeypatch.setattr(pipeline.httpx, "Client", lambda **kwargs: fake)
+
+    # Wrap fake.get to record a timestamp per call for rate analysis.
+    real_get = fake.get
+    import time
+
+    call_times: list[float] = []
+    call_lock = threading.Lock()
+
+    def _timed_get(url, params=None):
+        with call_lock:
+            call_times.append(time.monotonic())
+        return real_get(url, params=params)
+
+    fake.get = _timed_get
+
+    N = 30
+    _insert_papers_with_dois(conn, N)
+    cfg = _make_cfg(workers=8, inflight=8)
+    cfg.crossref.max_rps = 10.0
+    cfg.crossref.rps_burst = 10.0
+
+    start = time.monotonic()
+    out = pipeline.run_enrich(conn, cfg)
+    elapsed = time.monotonic() - start
+
+    assert out["enriched"] == N
+    assert fake.total_calls == N
+    assert len(call_times) == N
+
+    # Core invariant: no 1-second window contains more than
+    # (burst + rate) calls. Sliding window over every call:
+    for i, t in enumerate(call_times):
+        window = [u for u in call_times if t <= u < t + 1.0]
+        assert len(window) <= cfg.crossref.rps_burst + cfg.crossref.max_rps, (
+            f"too many calls in 1s window: {len(window)} at call {i}"
+        )
+
+    # Steady-state lower bound: we made 30 calls with a burst of 10
+    # and refill at 10/s. The first 10 can fire instantly, the next
+    # 20 must wait at 10/s = 2s. Expect elapsed >= ~1.8s (with a 10%
+    # slack for wall-clock jitter).
+    expected_min = (N - cfg.crossref.rps_burst) / cfg.crossref.max_rps
+    assert elapsed >= expected_min * 0.9, (
+        f"elapsed={elapsed:.3f}s below expected_min={expected_min:.3f}s"
+    )
+
+
+def test_parallel_enrich_max_rps_zero_disables_bucket(conn, monkeypatch):
+    """Setting ``max_rps = 0`` disables the token bucket entirely.
+    With a fast fake and no bucket, concurrency is purely governed
+    by ``max_inflight_requests`` and the run finishes quickly."""
+    fake = _FakeHttpClient(_CROSSREF_BODY)
+    monkeypatch.setattr(pipeline.httpx, "Client", lambda **kwargs: fake)
+
+    _insert_papers_with_dois(conn, 20)
+    cfg = _make_cfg(workers=8, inflight=8)
+    cfg.crossref.max_rps = 0.0  # disable bucket
+
+    import time
+
+    start = time.monotonic()
+    out = pipeline.run_enrich(conn, cfg)
+    elapsed = time.monotonic() - start
+
+    assert out["enriched"] == 20
+    # With no bucket and fast fake responses, this completes in well
+    # under 1 second even with 20 calls.
+    assert elapsed < 1.0
+
+
 def test_parallel_enrich_no_doi_writes_no_doi_status(conn, monkeypatch):
     """Papers without DOIs get a no-doi enrichment row without hitting
     the wire at all. This runs entirely in the main thread."""

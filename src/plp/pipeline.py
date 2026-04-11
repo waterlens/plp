@@ -22,6 +22,7 @@ import httpx
 from plp import acm as acm_module
 from plp import db
 from plp.cache import RequestCache
+from plp.concurrency import TokenBucket
 from plp.classifier import (
     Classifier,
     ClassifierInputs,
@@ -649,6 +650,19 @@ def run_enrich(
     lease_s = max(30, cfg.crossref.lease_timeout_seconds)
     db_path = _derive_db_path(conn) or cfg.db_path
 
+    # Rate cap: one shared token bucket across all workers. A value
+    # of 0 disables the bucket (in which case rate is shaped only by
+    # ``max_inflight_requests`` + response latency). With the default
+    # 10 rps + burst=10, each worker calls ``bucket.acquire()`` right
+    # before the HTTP request, *inside* the in-flight semaphore —
+    # this is intentional, see the worker body for rationale.
+    rate_bucket: Optional[TokenBucket] = None
+    if cfg.crossref.max_rps and cfg.crossref.max_rps > 0:
+        rate_bucket = TokenBucket(
+            rate_per_sec=cfg.crossref.max_rps,
+            burst=cfg.crossref.rps_burst,
+        )
+
     # Shared HTTP client for all workers. ``httpx.Client`` is
     # thread-safe; each worker wraps it in its own ``CrossrefClient``
     # so cache reads/writes bind to the worker's own SQLite connection.
@@ -706,6 +720,14 @@ def run_enrich(
                     with rate_sem:
                         if _stop_set(stop_flag):
                             return "stopped"
+                        # Rate-cap acquire happens INSIDE the
+                        # concurrency semaphore: an in-flight-but-
+                        # rate-limited worker keeps its slot, so the
+                        # semaphore still bounds simultaneous HTTP
+                        # sockets even when the bucket is making us
+                        # wait.
+                        if rate_bucket is not None:
+                            rate_bucket.acquire()
                         try:
                             work = client.lookup_doi(
                                 doi, bypass_cache=refresh_cache
@@ -773,6 +795,8 @@ def run_enrich(
                 with rate_sem:
                     if _stop_set(stop_flag):
                         return "stopped"
+                    if rate_bucket is not None:
+                        rate_bucket.acquire()
                     try:
                         candidates = client.search_by_title(
                             title,

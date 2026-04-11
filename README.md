@@ -567,33 +567,45 @@ reclaim the expired lease and retry the paper.
 
 ### Politeness
 
-- **Crossref** uses the `mailto` polite-pool User-Agent when
-  configured. Per the [Crossref rate-limit guidance](https://www.crossref.org/blog/announcing-changes-to-rest-api-rate-limits/),
-  polite-pool users can run meaningful concurrency without a
-  per-request delay — `plp`'s defaults of `max_workers: 8,
-  max_inflight_requests: 8, request_delay_seconds: 0` sit
-  comfortably inside that envelope.
-  **Anonymous** users (no `mailto`) should lower
-  `max_inflight_requests` to 2 and set `request_delay_seconds: 1.0`
-  to avoid throttling.
+- **Crossref** enforces Crossref's published limits for single-DOI
+  requests: **10 rps, 3 concurrent connections**
+  ([blog post](https://www.crossref.org/blog/announcing-changes-to-rest-api-rate-limits/)).
+  Two independent guards make sure we never exceed either cap:
+    - `crossref.max_inflight_requests` (default `3`) is a shared
+      `threading.Semaphore` that bounds concurrent HTTP calls.
+    - `crossref.max_rps` (default `10.0`) is a shared
+      [`TokenBucket`](src/plp/concurrency.py) that strictly caps the
+      observed request rate. Set to `0` to disable the bucket.
+    - `crossref.rps_burst` (default `null` → same as `max_rps`) sets
+      the bucket's burst ceiling. `10` means the first ten requests
+      can fire back-to-back after an idle period, then the rest is
+      paced at `max_rps`.
+  The bucket acquire happens *inside* the concurrency semaphore so
+  an in-flight-but-rate-limited worker keeps its slot — the
+  semaphore still bounds simultaneous HTTP sockets even when the
+  bucket is slowing us down.
+  Set `mailto` to a real email to join the Crossref polite pool.
 - **Classifier** defaults to `max_workers: 4, max_inflight_requests: 4`
   against any OpenAI-compatible endpoint. OpenAI Tier 3+ and most
   self-hosted endpoints handle 10+ in-flight easily; small tiers
-  should stay at 2–4.
+  should stay at 2–4. The classifier does not currently have a
+  `max_rps` bucket — if your provider enforces a strict rps cap,
+  lower `max_inflight_requests` accordingly.
 - **429 / rate-limit handling** is per-request: each worker's own
   retry loop in `Classifier._post_chat` / `CrossrefClient._get`
-  backs off on 5xx/429. Coordinated global back-off isn't implemented
-  — the semaphore keeps concurrency low enough that per-request
-  retries are sufficient.
+  backs off on 5xx/429. The shared bucket + semaphore are the first
+  line of defense; per-request retries handle whatever slips through.
 
 ### Configuration
 
 ```yaml
 crossref:
-  mailto: you@example.org     # required to safely use the defaults below
-  request_delay_seconds: 0.0  # polite pool; anon users: 1.0
-  max_workers: 8              # polite pool; anon users: 2
-  max_inflight_requests: 8    # polite pool; anon users: 2
+  mailto: you@example.org     # set to join the Crossref polite pool
+  request_delay_seconds: 0.0  # bucket handles pacing; leave at 0
+  max_workers: 3              # keep <= max_inflight_requests
+  max_inflight_requests: 3    # Crossref single-DOI concurrency cap
+  max_rps: 10.0               # Crossref single-DOI rate cap (0 to disable)
+  rps_burst: null             # null → same as max_rps
   lease_timeout_seconds: 300
 
 classifier:
