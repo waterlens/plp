@@ -562,9 +562,9 @@ def _is_enrich_fresh(
 
     1. No existing row → not fresh (needs processing).
     2. Hash mismatch → not fresh (inputs changed; reprocess).
-    3. Hash match, terminal status (``enriched`` / ``not-found`` /
+    3. Hash match, terminal status (``enriched`` /
        ``no-doi`` / ``ambiguous``) → **fresh**, skip.
-    4. Hash match, status ``failed``:
+    4. Hash match, status ``failed`` or ``not-found``:
        - No cooldown configured → not fresh (retry every run).
        - ``enriched_at`` (= last attempt time, since ``upsert``
          stamps it on every write) is **more recent** than
@@ -575,7 +575,7 @@ def _is_enrich_fresh(
         return False
     if existing["input_hash"] != current_hash:
         return False
-    if existing["status"] != "failed":
+    if existing["status"] not in ("failed", "not-found"):
         return True
     if cooldown_cutoff_iso is None:
         return False
@@ -980,7 +980,7 @@ def _is_openalex_fresh(
         return False
     if existing["input_hash"] != current_hash:
         return False
-    if existing["status"] != "failed":
+    if existing["status"] not in ("failed", "not-found"):
         return True
     if cooldown_cutoff_iso is None:
         return False
@@ -1344,7 +1344,7 @@ def _is_arxiv_enrich_fresh(
         return False
     if existing["input_hash"] != current_hash:
         return False
-    if existing["status"] != "failed":
+    if existing["status"] not in ("failed", "not-found"):
         return True
     if cooldown_cutoff_iso is None:
         return False

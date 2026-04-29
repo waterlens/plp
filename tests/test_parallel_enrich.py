@@ -304,37 +304,40 @@ def test_is_enrich_fresh_cooldown_rules():
     )
 
     # 3. Hash match, terminal statuses → fresh.
-    for terminal in ("enriched", "not-found", "no-doi", "ambiguous"):
+    for terminal in ("enriched", "no-doi", "ambiguous"):
         assert (
             _is_enrich_fresh(_Row("h", terminal, "2026-04-01"), "h", None) is True
         ), terminal
 
-    # 4. Hash match, status failed, no cooldown → not fresh (always retry).
-    assert (
-        _is_enrich_fresh(_Row("h", "failed", "2026-04-01"), "h", None) is False
-    )
+    # 4. Hash match, status failed or not-found, no cooldown → not fresh (always retry).
+    for retryable in ("failed", "not-found"):
+        assert (
+            _is_enrich_fresh(_Row("h", retryable, "2026-04-01"), "h", None) is False
+        ), retryable
 
-    # 5. Hash match, status failed, within cooldown → fresh.
+    # 5. Hash match, status failed/not-found, within cooldown → fresh.
     # enriched_at (2026-04-10T13:00) is AFTER cutoff (2026-04-10T12:00)
-    assert (
-        _is_enrich_fresh(
-            _Row("h", "failed", "2026-04-10T13:00:00Z"),
-            "h",
-            "2026-04-10T12:00:00Z",
-        )
-        is True
-    )
+    for retryable in ("failed", "not-found"):
+        assert (
+            _is_enrich_fresh(
+                _Row("h", retryable, "2026-04-10T13:00:00Z"),
+                "h",
+                "2026-04-10T12:00:00Z",
+            )
+            is True
+        ), retryable
 
-    # 6. Hash match, status failed, cooldown elapsed → not fresh (retry).
+    # 6. Hash match, status failed/not-found, cooldown elapsed → not fresh (retry).
     # enriched_at (2026-04-10T11:00) is BEFORE cutoff (2026-04-10T12:00)
-    assert (
-        _is_enrich_fresh(
-            _Row("h", "failed", "2026-04-10T11:00:00Z"),
-            "h",
-            "2026-04-10T12:00:00Z",
-        )
-        is False
-    )
+    for retryable in ("failed", "not-found"):
+        assert (
+            _is_enrich_fresh(
+                _Row("h", retryable, "2026-04-10T11:00:00Z"),
+                "h",
+                "2026-04-10T12:00:00Z",
+            )
+            is False
+        ), retryable
 
 
 def test_parallel_enrich_failed_row_in_cooldown_is_skipped(conn, monkeypatch):
